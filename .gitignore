@@ -1,0 +1,26 @@
+# Build output
+build/
+*.apk
+*.aab
+
+# Gradle
+.gradle/
+
+# Local properties (ключи, пути SDK)
+local.properties
+
+# IDE
+.idea/
+*.iml
+*.ipr
+*.iws
+
+# macOS / Windows
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Secrets / ключи (если появятся)
+keystore.properties
+google-services.json
+
