@@ -127,15 +127,31 @@ fun TunerScreen() {
         }
 
         if (connected) {
+            // Статус и громкость (скетч: GET, VOL +20 / VOL -20)
             Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                Button(onClick = { bleManager.send("STATUS") }) { Text("Статус") }
-                Button(onClick = { bleManager.send("VOL+") }) { Text("Гром+") }
-                Button(onClick = { bleManager.send("VOL-") }) { Text("Гром-") }
+                Button(onClick = { bleManager.send("GET") }) { Text("Статус") }
+                Button(onClick = { bleManager.send("VOL +20") }) { Text("Гром+") }
+                Button(onClick = { bleManager.send("VOL -20") }) { Text("Гром-") }
+            }
+            // Частота шагом 100 кГц (скетч: UP / DOWN)
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                Button(onClick = { bleManager.send("UP") }) { Text("Част+") }
+                Button(onClick = { bleManager.send("DOWN") }) { Text("Част-") }
+                Button(onClick = { bleManager.send("SCAN") }) { Text("Скан") }
+            }
+            // Режимы приёмника (скетч: MODE FREE / LIST / SCAN / VOL)
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                Button(onClick = { bleManager.send("MODE FREE") }) { Text("Free") }
+                Button(onClick = { bleManager.send("MODE LIST") }) { Text("List") }
             }
             Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                Button(onClick = { bleManager.send("FREQ+") }) { Text("Част+") }
-                Button(onClick = { bleManager.send("FREQ-") }) { Text("Част-") }
-                Button(onClick = { bleManager.send("SCAN") }) { Text("Скан") }
+                Button(onClick = { bleManager.send("MODE SCAN") }) { Text("Scanned") }
+                Button(onClick = { bleManager.send("MODE VOL") }) { Text("Volume") }
+            }
+            // Список станций (скетч: SAVE в free, DEL в list/scanned)
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                Button(onClick = { bleManager.send("SAVE") }) { Text("Сохранить") }
+                Button(onClick = { bleManager.send("DEL") }) { Text("Удалить") }
             }
         }
 
