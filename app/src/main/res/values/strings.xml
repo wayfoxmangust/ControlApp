@@ -1,6 +1,21 @@
 <resources>
     <string name="app_name">TEF6686 FM Tuner</string>
 
+    <!-- Кнопки -->
+    <string name="btn_scan">Сканировать</string>
+    <string name="btn_connect">Связь</string>
+    <string name="btn_connect_short">Связь</string>
+    <string name="btn_up">▶</string>
+    <string name="btn_down">◀</string>
+    <string name="btn_vol_up">Гром +</string>
+    <string name="btn_vol_dn">Гром −</string>
+    <string name="btn_mode_free">Свободно</string>
+    <string name="btn_mode_list">Список</string>
+    <string name="btn_mode_scan">Поиск</string>
+    <string name="btn_add">В список</string>
+    <string name="btn_del">Из списка</string>
+
+    <!-- Статусы и сообщения -->
     <string name="scan_hint">Нажми «Сканировать»</string>
     <string name="perms_denied">Разрешения не выданы</string>
     <string name="found">Найдено: %1$s</string>
@@ -12,6 +27,11 @@
     <string name="no_answer">Не отвечает. Проверь питание приёмника или просканируй</string>
     <string name="connect_btn">Связь</string>
     <string name="disconnect_btn">Отключить</string>
+    <string name="list_count">В списке станций: %1$d</string>
+    <string name="err_mode">Недоступно в этом режиме</string>
+    <string name="list_empty">Список пуст</string>
+
+    <!-- Прочее -->
     <string name="dash">—</string>
     <string name="freq_fmt">%1$02d.%2$02d</string>
 </resources>

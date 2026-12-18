@@ -15,6 +15,7 @@ import android.widget.TextView
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.edit
+
 class MainActivity : AppCompatActivity() {
 
     private lateinit var ble: BleManager
@@ -27,7 +28,6 @@ class MainActivity : AppCompatActivity() {
     private lateinit var pbVol: ProgressBar
     private lateinit var btnScan: Button
     private lateinit var btnConnect: Button
-    private lateinit var btnStatus: Button
     private lateinit var btnUp: Button
     private lateinit var btnDown: Button
     private lateinit var btnVolUp: Button
@@ -35,6 +35,8 @@ class MainActivity : AppCompatActivity() {
     private lateinit var btnModeFree: Button
     private lateinit var btnModeList: Button
     private lateinit var btnModeScan: Button
+    private lateinit var btnAdd: Button
+    private lateinit var btnDel: Button
 
     private var foundDevice: BluetoothDevice? = null
     private var currentMac: String? = null
@@ -42,18 +44,19 @@ class MainActivity : AppCompatActivity() {
     private var manualDisconnect = false
     private var lastAutoTry = 0L
 
-    // Диапазон громкости приёмника в десятых дБ — поправь, если у тебя другой
-    private val volMin = -600   // -60.0 дБ
-    private val volMax = 30     // +3.0 дБ
+    // Диапазон громкости приёмника в десятых дБ (как в скетче: -600..+240)
+    private val volMin = -600
+    private val volMax = 240
 
     private val ui = Handler(Looper.getMainLooper())
 
-    // Секундный опрос состояния: частота, режим, громкость, RDS
+    // Секундный опрос состояния; RDS опрашиваем с паузой 300 мс,
+    // чтобы GET и RDS? не вставали в очередь впритык
     private val pollRunnable = object : Runnable {
         override fun run() {
             if (!connected) return
             ble.send("GET")
-            ble.send("RDS?")
+            ui.postDelayed({ if (connected) ble.send("RDS?") }, 300)
             ui.postDelayed(this, 1000)
         }
     }
@@ -78,7 +81,6 @@ class MainActivity : AppCompatActivity() {
         pbVol = findViewById(R.id.pbVol)
         btnScan = findViewById(R.id.btnScan)
         btnConnect = findViewById(R.id.btnConnect)
-        btnStatus = findViewById(R.id.btnStatus)
         btnUp = findViewById(R.id.btnUp)
         btnDown = findViewById(R.id.btnDown)
         btnVolUp = findViewById(R.id.btnVolUp)
@@ -86,12 +88,14 @@ class MainActivity : AppCompatActivity() {
         btnModeFree = findViewById(R.id.btnModeFree)
         btnModeList = findViewById(R.id.btnModeList)
         btnModeScan = findViewById(R.id.btnModeScan)
+        btnAdd = findViewById(R.id.btnAdd)
+        btnDel = findViewById(R.id.btnDel)
 
         btnConnect.isEnabled = false
         resetIndicators()
 
         // --- колбэки из BleManager ---
-        ble.onLog = { s -> tvInfo.text = s }
+        ble.onLog = { s -> ui.post { tvInfo.text = s } }
         ble.onMessage = { m -> ui.post { handleMessage(m) } }
 
         ble.onDeviceFound = { d ->
@@ -144,16 +148,12 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
-        // Статус: розовый, пока ждём ответ очередного GET
-        btnStatus.setOnClickListener {
-            btnStatus.setBackgroundColor(pink)
-            ble.send("GET")
-        }
-
-        // Режимы: нажатие шлёт команду, зелёный придёт с ответом "OK ..."
         btnModeFree.setOnClickListener { if (connected) ble.send("MODE FREE") }
         btnModeList.setOnClickListener { if (connected) ble.send("MODE LIST") }
         btnModeScan.setOnClickListener { if (connected) ble.send("MODE SCAN") }
+
+        btnAdd.setOnClickListener { if (connected) ble.send("SAVE") }
+        btnDel.setOnClickListener { if (connected) ble.send("DEL") }
 
         btnUp.setOnClickListener { ble.send("UP") }
         btnDown.setOnClickListener { ble.send("DOWN") }
@@ -190,17 +190,16 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun handleMessage(m: String) {
-        // частота: "FREQ=10010" из пуша или из ответа на GET
+        // частота: "FREQ=10010" из ответа на GET и из OK FREQ
         Regex("FREQ[= ](\\d+)").find(m)?.groupValues?.get(1)
             ?.toIntOrNull()?.let { showFreq(it) }
 
-        // громкость из ответа на GET — сразу в полосу
+        // громкость: "VOL=0" из GET или "VOL 20" из ответа на VOL
         Regex("VOL[= ](-?\\d+)").find(m)?.groupValues?.get(1)
             ?.toIntOrNull()?.let { showVol(it) }
 
         // режим из ответа на GET
         Regex("MODE=(\\w+)").find(m)?.let { sm ->
-            btnStatus.setBackgroundColor(gray)
             highlightMode(sm.groupValues[1])
         }
 
@@ -208,6 +207,14 @@ class MainActivity : AppCompatActivity() {
         Regex("^OK (free|list|scanned|volume)\\b").find(m)?.let { om ->
             highlightMode(om.groupValues[1])
         }
+
+        // ответ на SAVE: "LIST <N>"
+        Regex("^LIST (\\d+)$").find(m)?.let { lm ->
+            tvInfo.text = getString(R.string.list_count, lm.groupValues[1].toInt())
+        }
+
+        if (m == "ERR MODE") tvInfo.text = getString(R.string.err_mode)
+        if (m == "LIST EMPTY") tvInfo.text = getString(R.string.list_empty)
 
         // RDS: "RDS=NAME=XXXXXXXX|TEXT=..."
         if (m.startsWith("RDS=")) {
@@ -231,15 +238,13 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun resetIndicators() {
-        btnStatus.setBackgroundColor(gray)
-        highlightMode("")            // ни один не зелёный
+        highlightMode("")
     }
 
     private fun showFreq(f: Int) {
         tvFreq.text = getString(R.string.freq_fmt, f / 100, f % 100)
     }
 
-    private val pink = Color.rgb(233, 30, 99)
     private val green = Color.rgb(56, 142, 60)
     private val gray = Color.DKGRAY
 

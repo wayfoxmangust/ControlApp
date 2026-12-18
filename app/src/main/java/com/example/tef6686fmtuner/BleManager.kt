@@ -12,8 +12,10 @@ import android.bluetooth.BluetoothProfile
 import android.bluetooth.le.ScanCallback
 import android.bluetooth.le.ScanResult
 import android.content.Context
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.util.Log
 import java.util.UUID
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -65,10 +67,25 @@ class BleManager(context: Context) {
         }
     }
 
+    @Suppress("DEPRECATION")
     fun connect(device: BluetoothDevice) {
         try {
             onLog?.invoke("Подключаюсь к ${device.address}...")
-            gatt = device.connectGatt(null, false, gattCallback)
+            gatt = when {
+                Build.VERSION.SDK_INT >= 37 -> {
+                    val settings = android.bluetooth.BluetoothGattConnectionSettings.Builder()
+                        .setTransport(BluetoothDevice.TRANSPORT_LE)
+                        .setAutoConnectEnabled(false)
+                        .build()
+                    device.connectGatt(settings, { it.run() }, gattCallback)
+                }
+                else -> device.connectGatt(
+                    null, false, gattCallback,
+                    BluetoothDevice.TRANSPORT_LE,
+                    BluetoothDevice.PHY_LE_1M,
+                    mainHandler
+                )
+            }
         } catch (_: SecurityException) {
             onLog?.invoke("Нет разрешения на подключение")
         }
@@ -121,6 +138,7 @@ class BleManager(context: Context) {
         }
 
         override fun onMtuChanged(g: BluetoothGatt, mtu: Int, status: Int) {
+            Log.d("BLE", "MTU=$mtu")
             if (!servicesDone) {
                 servicesDone = true
                 g.discoverServices()
@@ -176,6 +194,7 @@ class BleManager(context: Context) {
         ) {
             if (characteristic.uuid != Protocol.TX_UUID) return
             val text = String(value).trim()
+            Log.d("BLE", "rx: $text")          // временно: для проверки доставки
             if (text.isNotEmpty()) ui { onMessage?.invoke(text) }
         }
     }
