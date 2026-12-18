@@ -2,178 +2,253 @@ package com.example.tef6686fmtuner
 
 import android.Manifest
 import android.bluetooth.BluetoothDevice
+import android.content.Context
+import android.content.SharedPreferences
 import android.content.pm.PackageManager
+import android.graphics.Color
 import android.os.Bundle
-import androidx.activity.ComponentActivity
-import androidx.activity.compose.rememberLauncherForActivityResult
-import androidx.activity.compose.setContent
-import androidx.activity.enableEdgeToEdge
+import android.os.Handler
+import android.os.Looper
+import android.widget.Button
+import android.widget.ProgressBar
+import android.widget.TextView
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.foundation.background
-import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.*
-import androidx.compose.runtime.*
-import androidx.compose.ui.Alignment
-import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
-import androidx.core.content.ContextCompat
-import android.bluetooth.BluetoothAdapter
-import android.bluetooth.BluetoothManager
+import androidx.appcompat.app.AppCompatActivity
+import androidx.core.content.edit
+class MainActivity : AppCompatActivity() {
 
-class MainActivity : ComponentActivity() {
+    private lateinit var ble: BleManager
+    private lateinit var prefs: SharedPreferences
+
+    private lateinit var tvFreq: TextView
+    private lateinit var tvRdsName: TextView
+    private lateinit var tvRdsText: TextView
+    private lateinit var tvInfo: TextView
+    private lateinit var pbVol: ProgressBar
+    private lateinit var btnScan: Button
+    private lateinit var btnConnect: Button
+    private lateinit var btnStatus: Button
+    private lateinit var btnUp: Button
+    private lateinit var btnDown: Button
+    private lateinit var btnVolUp: Button
+    private lateinit var btnVolDn: Button
+    private lateinit var btnModeFree: Button
+    private lateinit var btnModeList: Button
+    private lateinit var btnModeScan: Button
+
+    private var foundDevice: BluetoothDevice? = null
+    private var currentMac: String? = null
+    private var connected = false
+    private var manualDisconnect = false
+    private var lastAutoTry = 0L
+
+    // Диапазон громкости приёмника в десятых дБ — поправь, если у тебя другой
+    private val volMin = -600   // -60.0 дБ
+    private val volMax = 30     // +3.0 дБ
+
+    private val ui = Handler(Looper.getMainLooper())
+
+    // Секундный опрос состояния: частота, режим, громкость, RDS
+    private val pollRunnable = object : Runnable {
+        override fun run() {
+            if (!connected) return
+            ble.send("GET")
+            ble.send("RDS?")
+            ui.postDelayed(this, 1000)
+        }
+    }
+
+    private val permLauncher =
+        registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { r ->
+            if (r.values.all { it }) afterPermissions()
+            else tvInfo.text = getString(R.string.perms_denied)
+        }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        enableEdgeToEdge()
+        setContentView(R.layout.activity_main)
 
-        setContent {
-            MaterialTheme {
-                Surface(Modifier.fillMaxSize()) {
-                    TunerScreen()
+        ble = BleManager(this)
+        prefs = getSharedPreferences("tuner", Context.MODE_PRIVATE)
+
+        tvFreq = findViewById(R.id.tvFreq)
+        tvRdsName = findViewById(R.id.tvRdsName)
+        tvRdsText = findViewById(R.id.tvRdsText)
+        tvInfo = findViewById(R.id.tvInfo)
+        pbVol = findViewById(R.id.pbVol)
+        btnScan = findViewById(R.id.btnScan)
+        btnConnect = findViewById(R.id.btnConnect)
+        btnStatus = findViewById(R.id.btnStatus)
+        btnUp = findViewById(R.id.btnUp)
+        btnDown = findViewById(R.id.btnDown)
+        btnVolUp = findViewById(R.id.btnVolUp)
+        btnVolDn = findViewById(R.id.btnVolDn)
+        btnModeFree = findViewById(R.id.btnModeFree)
+        btnModeList = findViewById(R.id.btnModeList)
+        btnModeScan = findViewById(R.id.btnModeScan)
+
+        btnConnect.isEnabled = false
+        resetIndicators()
+
+        // --- колбэки из BleManager ---
+        ble.onLog = { s -> tvInfo.text = s }
+        ble.onMessage = { m -> ui.post { handleMessage(m) } }
+
+        ble.onDeviceFound = { d ->
+            val name = try { d.name } catch (_: SecurityException) { null }
+            if (name?.startsWith("TEF6686") == true) {
+                foundDevice = d
+                ble.stopScan()
+                btnConnect.isEnabled = true
+                tvInfo.text = getString(R.string.found, name)
+            }
+        }
+
+        ble.onConnected = { ok ->
+            if (ok) {
+                connected = true
+                currentMac?.let { prefs.edit { putString("mac", it) } }
+                btnConnect.text = getString(R.string.disconnect_btn)
+                btnConnect.isEnabled = true
+                ui.post(pollRunnable)         // стартуем опрос состояния
+            } else {
+                connected = false
+                ui.removeCallbacks(pollRunnable)
+                btnConnect.text = getString(R.string.connect_btn)
+                resetIndicators()
+                pbVol.progress = 0
+                if (manualDisconnect) {
+                    manualDisconnect = false
+                    tvInfo.text = getString(R.string.disconnected)
+                } else {
+                    tvInfo.text = getString(R.string.reconnecting)
+                    ui.postDelayed({ tryAutoConnect() }, 3000)
                 }
             }
         }
+
+        // --- кнопки ---
+        btnScan.setOnClickListener {
+            foundDevice = null
+            btnConnect.isEnabled = false
+            tvInfo.text = getString(R.string.searching)
+            ble.startScan()
+        }
+
+        btnConnect.setOnClickListener {
+            if (connected) {
+                manualDisconnect = true
+                ble.disconnect()
+            } else {
+                connectTo(foundDevice)
+            }
+        }
+
+        // Статус: розовый, пока ждём ответ очередного GET
+        btnStatus.setOnClickListener {
+            btnStatus.setBackgroundColor(pink)
+            ble.send("GET")
+        }
+
+        // Режимы: нажатие шлёт команду, зелёный придёт с ответом "OK ..."
+        btnModeFree.setOnClickListener { if (connected) ble.send("MODE FREE") }
+        btnModeList.setOnClickListener { if (connected) ble.send("MODE LIST") }
+        btnModeScan.setOnClickListener { if (connected) ble.send("MODE SCAN") }
+
+        btnUp.setOnClickListener { ble.send("UP") }
+        btnDown.setOnClickListener { ble.send("DOWN") }
+        btnVolUp.setOnClickListener { ble.send("VOL +20") }
+        btnVolDn.setOnClickListener { ble.send("VOL -20") }
+
+        if (!hasPerms()) permLauncher.launch(neededPerms())
+        else afterPermissions()
     }
-}
 
-@Composable
-fun TunerScreen() {
-    val context = LocalContext.current
-    val bleManager = remember { BleManager(context) }
-
-    var log by remember { mutableStateOf("Готов.\n") }
-    var devices by remember { mutableStateOf(listOf<BluetoothDevice>()) }
-    var connected by remember { mutableStateOf(false) }
-
-    fun append(msg: String) {
-        log = (log + msg + "\n").takeLast(4000)
+    private fun afterPermissions() {
+        val mac = prefs.getString("mac", null)
+        if (mac != null) tryAutoConnect()
+        else tvInfo.text = getString(R.string.scan_hint)
     }
 
-    bleManager.onLog = { append(it) }
-    bleManager.onDeviceFound = { dev ->
-        if (devices.none { it.address == dev.address }) devices = devices + dev
+    private fun tryAutoConnect() {
+        if (connected) return
+        if (System.currentTimeMillis() - lastAutoTry < 5000) return
+        lastAutoTry = System.currentTimeMillis()
+        val mac = prefs.getString("mac", null) ?: return
+        tvInfo.text = getString(R.string.auto_connect, mac)
+        connectTo(try { ble.remoteDevice(mac) } catch (_: Exception) { null })
     }
-    bleManager.onConnected = { connected = it }
 
-    fun btPermissions(): Array<String> = arrayOf(
+    private fun connectTo(d: BluetoothDevice?) {
+        if (d == null) { tvInfo.text = getString(R.string.no_device); return }
+        btnConnect.isEnabled = true
+        currentMac = d.address
+        ble.connect(d)
+        ui.postDelayed({
+            if (!connected) tvInfo.text = getString(R.string.no_answer)
+        }, 8000)
+    }
+
+    private fun handleMessage(m: String) {
+        // частота: "FREQ=10010" из пуша или из ответа на GET
+        Regex("FREQ[= ](\\d+)").find(m)?.groupValues?.get(1)
+            ?.toIntOrNull()?.let { showFreq(it) }
+
+        // громкость из ответа на GET — сразу в полосу
+        Regex("VOL[= ](-?\\d+)").find(m)?.groupValues?.get(1)
+            ?.toIntOrNull()?.let { showVol(it) }
+
+        // режим из ответа на GET
+        Regex("MODE=(\\w+)").find(m)?.let { sm ->
+            btnStatus.setBackgroundColor(gray)
+            highlightMode(sm.groupValues[1])
+        }
+
+        // подтверждение смены режима: "OK free", "OK list", "OK scanned", "OK volume"
+        Regex("^OK (free|list|scanned|volume)\\b").find(m)?.let { om ->
+            highlightMode(om.groupValues[1])
+        }
+
+        // RDS: "RDS=NAME=XXXXXXXX|TEXT=..."
+        if (m.startsWith("RDS=")) {
+            val name = Regex("NAME=([^|]*)").find(m)?.groupValues?.get(1)?.trim().orEmpty()
+            val text = Regex("TEXT=(.*)").find(m)?.groupValues?.get(1)?.trim().orEmpty()
+            if (name.isNotEmpty() || text.isNotEmpty()) {
+                tvRdsName.text = name.ifEmpty { getString(R.string.dash) }
+                tvRdsText.text = text
+            }
+        }
+    }
+
+    private fun showVol(vol: Int) {
+        pbVol.progress = ((vol.coerceIn(volMin, volMax) - volMin) * 100) / (volMax - volMin)
+    }
+
+    private fun highlightMode(modeName: String) {
+        btnModeFree.setBackgroundColor(if (modeName == "free") green else gray)
+        btnModeList.setBackgroundColor(if (modeName == "list") green else gray)
+        btnModeScan.setBackgroundColor(if (modeName == "scanned") green else gray)
+    }
+
+    private fun resetIndicators() {
+        btnStatus.setBackgroundColor(gray)
+        highlightMode("")            // ни один не зелёный
+    }
+
+    private fun showFreq(f: Int) {
+        tvFreq.text = getString(R.string.freq_fmt, f / 100, f % 100)
+    }
+
+    private val pink = Color.rgb(233, 30, 99)
+    private val green = Color.rgb(56, 142, 60)
+    private val gray = Color.DKGRAY
+
+    private fun neededPerms(): Array<String> = arrayOf(
         Manifest.permission.BLUETOOTH_SCAN,
         Manifest.permission.BLUETOOTH_CONNECT
     )
 
-    fun hasAllPermissions(): Boolean =
-        btPermissions().all {
-            ContextCompat.checkSelfPermission(context, it) ==
-                    PackageManager.PERMISSION_GRANTED
-        }
-
-    val permissionLauncher = rememberLauncherForActivityResult(
-        ActivityResultContracts.RequestMultiplePermissions()
-    ) { result: Map<String, Boolean> ->
-        if (result.values.all { it }) {
-            append("Права получены, запускаю поиск")
-            bleManager.startScan()
-        } else {
-            append("Разрешения не получены — сканирование недоступно")
-        }
-    }
-
-    fun startScanWithPermissions() {
-        if (hasAllPermissions()) {
-            append("DEBUG: BluetoothAdapter.isEnabled = ${BluetoothAdapter.getDefaultAdapter()?.isEnabled}")
-            append("DEBUG: hasAllPermissions() = ${hasAllPermissions()}")
-
-            bleManager.startScan()
-        } else {
-            append("Запрашиваю разрешения Bluetooth...")
-            permissionLauncher.launch(btPermissions())
-        }
-    }
-
-    Column(
-        Modifier.fillMaxSize().padding(12.dp),
-        verticalArrangement = Arrangement.spacedBy(10.dp)
-    ) {
-        Text(
-            if (connected) "Приёмник подключён" else "Ожидание подключения",
-            style = MaterialTheme.typography.titleMedium
-        )
-
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            Button(onClick = { startScanWithPermissions() }) { Text("Сканировать") }
-            OutlinedButton(onClick = { bleManager.stopScan() }) { Text("Стоп") }
-        }
-
-        if (devices.isNotEmpty()) {
-            LazyColumn(Modifier.height(180.dp)) {
-                items(devices) { dev ->
-                    Row(
-                        Modifier.fillMaxWidth().padding(vertical = 4.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Column(Modifier.weight(1f)) {
-                            Text(dev.name ?: "(без имени)", fontSize = 15.sp)
-                            Text(dev.address, fontSize = 11.sp, color = Color.Gray)
-                        }
-                        Button(
-                            enabled = !connected,
-                            onClick = { bleManager.connect(dev) }
-                        ) { Text("Связь") }
-                    }
-                }
-            }
-        }
-
-        if (connected) {
-            // Статус и громкость (скетч: GET, VOL +20 / VOL -20)
-            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                Button(onClick = { bleManager.send("GET") }) { Text("Статус") }
-                Button(onClick = { bleManager.send("VOL +20") }) { Text("Гром+") }
-                Button(onClick = { bleManager.send("VOL -20") }) { Text("Гром-") }
-            }
-            // Частота шагом 100 кГц (скетч: UP / DOWN)
-            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                Button(onClick = { bleManager.send("UP") }) { Text("Част+") }
-                Button(onClick = { bleManager.send("DOWN") }) { Text("Част-") }
-                Button(onClick = { bleManager.send("SCAN") }) { Text("Скан") }
-            }
-            // Режимы приёмника (скетч: MODE FREE / LIST / SCAN / VOL)
-            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                Button(onClick = { bleManager.send("MODE FREE") }) { Text("Free") }
-                Button(onClick = { bleManager.send("MODE LIST") }) { Text("List") }
-            }
-            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                Button(onClick = { bleManager.send("MODE SCAN") }) { Text("Scanned") }
-                Button(onClick = { bleManager.send("MODE VOL") }) { Text("Volume") }
-            }
-            // Список станций (скетч: SAVE в free, DEL в list/scanned)
-            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                Button(onClick = { bleManager.send("SAVE") }) { Text("Сохранить") }
-                Button(onClick = { bleManager.send("DEL") }) { Text("Удалить") }
-            }
-        }
-
-        Text("Лог:", style = MaterialTheme.typography.titleSmall)
-        Box(
-            Modifier
-                .fillMaxWidth()
-                .weight(1f)
-                .background(Color(0xFF101010), RoundedCornerShape(8.dp))
-                .padding(8.dp)
-        ) {
-            Text(
-                log,
-                color = Color(0xFF9FE89F),
-                fontSize = 12.sp,
-                modifier = Modifier.verticalScroll(rememberScrollState())
-            )
-        }
-    }
+    private fun hasPerms(): Boolean =
+        checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT) ==
+                PackageManager.PERMISSION_GRANTED
 }

@@ -12,6 +12,8 @@ import android.bluetooth.BluetoothProfile
 import android.bluetooth.le.ScanCallback
 import android.bluetooth.le.ScanResult
 import android.content.Context
+import android.os.Handler
+import android.os.Looper
 import java.util.UUID
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -24,21 +26,28 @@ class BleManager(context: Context) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
     private val bt = context.getSystemService(Context.BLUETOOTH_SERVICE)
             as BluetoothManager
+    private val mainHandler = Handler(Looper.getMainLooper())
 
     private var gatt: BluetoothGatt? = null
+    private var servicesDone = false
+    private var subscribed = false
 
     var onLog: ((String) -> Unit)? = null
+    var onMessage: ((String) -> Unit)? = null
     var onDeviceFound: ((BluetoothDevice) -> Unit)? = null
     var onConnected: ((Boolean) -> Unit)? = null
 
     private fun ui(block: () -> Unit) = scope.launch { block() }
 
+    fun remoteDevice(mac: String): BluetoothDevice =
+        bt.adapter!!.getRemoteDevice(mac)
+
     fun startScan() {
         try {
-            val ble = bt.adapter?.bluetoothLeScanner
-            if (ble == null) { onLog?.invoke("Bluetooth недоступен"); return }
+            val bleScanner = bt.adapter?.bluetoothLeScanner
+            if (bleScanner == null) { onLog?.invoke("Bluetooth недоступен"); return }
             onLog?.invoke("Поиск устройств...")
-            ble.startScan(scanCallback)
+            bleScanner.startScan(scanCallback)
         } catch (_: SecurityException) {
             onLog?.invoke("Нет разрешения на сканирование")
         }
@@ -48,7 +57,6 @@ class BleManager(context: Context) {
         try {
             bt.adapter?.bluetoothLeScanner?.stopScan(scanCallback)
         } catch (_: Exception) {}
-        onLog?.invoke("Поиск остановлен")
     }
 
     private val scanCallback = object : ScanCallback() {
@@ -74,9 +82,8 @@ class BleManager(context: Context) {
         try {
             g.writeCharacteristic(
                 rx, payload,
-                BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
+                BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE
             )
-            onLog?.invoke(">> $text")
         } catch (_: SecurityException) {
             onLog?.invoke("Нет разрешения на запись")
         }
@@ -84,8 +91,6 @@ class BleManager(context: Context) {
 
     fun disconnect() {
         try { gatt?.disconnect() } catch (_: Exception) {}
-        gatt = null
-        onConnected?.invoke(false)
     }
 
     private val gattCallback = object : BluetoothGattCallback() {
@@ -93,10 +98,20 @@ class BleManager(context: Context) {
         override fun onConnectionStateChange(g: BluetoothGatt, status: Int, newState: Int) {
             when (newState) {
                 BluetoothProfile.STATE_CONNECTED -> {
-                    ui { onLog?.invoke("Подключено, ищу сервисы...") }
-                    g.discoverServices()
+                    ui { onLog?.invoke("Подключено, согласование MTU...") }
+                    servicesDone = false
+                    subscribed = false
+                    try { g.requestMtu(185) } catch (_: Exception) {
+                        servicesDone = true
+                        g.discoverServices()
+                    }
+                    // страховка: если onMtuChanged не пришёл — ищем сервисы всё равно
+                    mainHandler.postDelayed({
+                        if (!servicesDone) g.discoverServices()
+                    }, 1500)
                 }
                 BluetoothProfile.STATE_DISCONNECTED -> {
+                    subscribed = false
                     ui {
                         onConnected?.invoke(false)
                         onLog?.invoke("Разъединение")
@@ -105,7 +120,15 @@ class BleManager(context: Context) {
             }
         }
 
+        override fun onMtuChanged(g: BluetoothGatt, mtu: Int, status: Int) {
+            if (!servicesDone) {
+                servicesDone = true
+                g.discoverServices()
+            }
+        }
+
         override fun onServicesDiscovered(g: BluetoothGatt, status: Int) {
+            servicesDone = true
             if (status != BluetoothGatt.GATT_SUCCESS) {
                 ui { onLog?.invoke("Ошибка поиска сервисов: $status") }
                 return
@@ -116,6 +139,7 @@ class BleManager(context: Context) {
                 ui { onLog?.invoke("Сервис или TX-характеристика не найдены") }
                 return
             }
+            if (subscribed) return
             try {
                 g.setCharacteristicNotification(tx, true)
                 val cccd: BluetoothGattDescriptor? = tx.getDescriptor(
@@ -134,10 +158,11 @@ class BleManager(context: Context) {
         override fun onDescriptorWrite(g: BluetoothGatt, d: BluetoothGattDescriptor, status: Int) {
             if (d.characteristic.uuid != Protocol.TX_UUID) return
             if (status == BluetoothGatt.GATT_SUCCESS) {
+                subscribed = true
+                try { g.requestConnectionPriority(BluetoothGatt.CONNECTION_PRIORITY_HIGH) } catch (_: Exception) {}
                 ui {
-                    onLog?.invoke("Подписка на уведомления активна")
+                    onLog?.invoke("Подписка активна")
                     onConnected?.invoke(true)
-                    onLog?.invoke("Готово. Приёмник на связи!")
                 }
             } else {
                 ui { onLog?.invoke("Ошибка записи CCCD: код $status") }
@@ -151,7 +176,7 @@ class BleManager(context: Context) {
         ) {
             if (characteristic.uuid != Protocol.TX_UUID) return
             val text = String(value).trim()
-            if (text.isNotEmpty()) ui { onLog?.invoke("<< $text") }
+            if (text.isNotEmpty()) ui { onMessage?.invoke(text) }
         }
     }
 }
