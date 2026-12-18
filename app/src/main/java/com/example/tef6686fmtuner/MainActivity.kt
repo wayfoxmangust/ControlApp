@@ -25,6 +25,8 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
+import android.bluetooth.BluetoothAdapter
+import android.bluetooth.BluetoothManager
 
 class MainActivity : ComponentActivity() {
 
@@ -85,6 +87,9 @@ fun TunerScreen() {
 
     fun startScanWithPermissions() {
         if (hasAllPermissions()) {
+            append("DEBUG: BluetoothAdapter.isEnabled = ${BluetoothAdapter.getDefaultAdapter()?.isEnabled}")
+            append("DEBUG: hasAllPermissions() = ${hasAllPermissions()}")
+
             bleManager.startScan()
         } else {
             append("Запрашиваю разрешения Bluetooth...")
