@@ -10,8 +10,8 @@
     <string name="btn_vol_up">Гром +</string>
     <string name="btn_vol_dn">Гром −</string>
     <string name="btn_mode_free">Ручной</string>
-    <string name="btn_mode_list">Сканированы</string>
-    <string name="btn_mode_scan">Список</string>
+    <string name="btn_mode_list">Мой список</string>
+    <string name="btn_mode_scan">Скан-список</string>
     <string name="btn_add">Добавить в список</string>
     <string name="btn_del">Удалить из списка</string>
 
