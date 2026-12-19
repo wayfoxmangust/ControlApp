@@ -9,6 +9,7 @@ import android.graphics.Color
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.view.View
 import android.widget.Button
 import android.widget.ProgressBar
 import android.widget.TextView
@@ -26,15 +27,12 @@ class MainActivity : AppCompatActivity() {
     private lateinit var tvRdsText: TextView
     private lateinit var tvInfo: TextView
     private lateinit var pbVol: ProgressBar
-    private lateinit var btnScan: Button
-    private lateinit var btnConnect: Button
+    private lateinit var btnConn: Button      // Сканировать / Связь / Отключить — одна кнопка
     private lateinit var btnUp: Button
     private lateinit var btnDown: Button
     private lateinit var btnVolUp: Button
     private lateinit var btnVolDn: Button
-    private lateinit var btnModeFree: Button
-    private lateinit var btnModeList: Button
-    private lateinit var btnModeScan: Button
+    private lateinit var btnMode: Button      // Ручной / Список / Поиск — одна кнопка
     private lateinit var btnAdd: Button
     private lateinit var btnDel: Button
 
@@ -44,14 +42,16 @@ class MainActivity : AppCompatActivity() {
     private var manualDisconnect = false
     private var lastAutoTry = 0L
 
+    // 0 = Ручной (free), 1 = Список (list), 2 = Поиск (scanned); -1 = статус ещё неизвестен
+    private var modeIndex = -1
+
     // Диапазон громкости приёмника в десятых дБ (как в скетче: -600..+240)
     private val volMin = -600
     private val volMax = 240
 
     private val ui = Handler(Looper.getMainLooper())
 
-    // Секундный опрос состояния; RDS опрашиваем с паузой 300 мс,
-    // чтобы GET и RDS? не вставали в очередь впритык
+    // Секундный опрос состояния; RDS опрашиваем с паузой 300 мс
     private val pollRunnable = object : Runnable {
         override fun run() {
             if (!connected) return
@@ -79,19 +79,16 @@ class MainActivity : AppCompatActivity() {
         tvRdsText = findViewById(R.id.tvRdsText)
         tvInfo = findViewById(R.id.tvInfo)
         pbVol = findViewById(R.id.pbVol)
-        btnScan = findViewById(R.id.btnScan)
-        btnConnect = findViewById(R.id.btnConnect)
+        btnConn = findViewById(R.id.btnConn)
         btnUp = findViewById(R.id.btnUp)
         btnDown = findViewById(R.id.btnDown)
         btnVolUp = findViewById(R.id.btnVolUp)
         btnVolDn = findViewById(R.id.btnVolDn)
-        btnModeFree = findViewById(R.id.btnModeFree)
-        btnModeList = findViewById(R.id.btnModeList)
-        btnModeScan = findViewById(R.id.btnModeScan)
+        btnMode = findViewById(R.id.btnMode)
         btnAdd = findViewById(R.id.btnAdd)
         btnDel = findViewById(R.id.btnDel)
 
-        btnConnect.isEnabled = false
+        setConnState(0)                 // стартуем в состоянии «Сканировать»
         resetIndicators()
 
         // --- колбэки из BleManager ---
@@ -103,7 +100,7 @@ class MainActivity : AppCompatActivity() {
             if (name?.startsWith("TEF6686") == true) {
                 foundDevice = d
                 ble.stopScan()
-                btnConnect.isEnabled = true
+                setConnState(1)         // нашлось — кнопка становится «Связь»
                 tvInfo.text = getString(R.string.found, name)
             }
         }
@@ -112,13 +109,13 @@ class MainActivity : AppCompatActivity() {
             if (ok) {
                 connected = true
                 currentMac?.let { prefs.edit { putString("mac", it) } }
-                btnConnect.text = getString(R.string.disconnect_btn)
-                btnConnect.isEnabled = true
-                ui.post(pollRunnable)         // стартуем опрос состояния
+                setConnState(2)         // подключено — «Отключить»
+                ui.post(pollRunnable)   // GET придёт через секунду и выставит режим по статусу
             } else {
                 connected = false
+                modeIndex = -1
                 ui.removeCallbacks(pollRunnable)
-                btnConnect.text = getString(R.string.connect_btn)
+                setConnState(if (foundDevice != null) 1 else 0)
                 resetIndicators()
                 pbVol.progress = 0
                 if (manualDisconnect) {
@@ -132,25 +129,24 @@ class MainActivity : AppCompatActivity() {
         }
 
         // --- кнопки ---
-        btnScan.setOnClickListener {
-            foundDevice = null
-            btnConnect.isEnabled = false
-            tvInfo.text = getString(R.string.searching)
-            ble.startScan()
-        }
-
-        btnConnect.setOnClickListener {
-            if (connected) {
-                manualDisconnect = true
-                ble.disconnect()
-            } else {
-                connectTo(foundDevice)
+        btnConn.setOnClickListener {
+            when {
+                connected -> { manualDisconnect = true; ble.disconnect() }
+                foundDevice != null -> connectTo(foundDevice)
+                else -> {
+                    foundDevice = null
+                    tvInfo.text = getString(R.string.searching)
+                    ble.startScan()
+                }
             }
         }
 
-        btnModeFree.setOnClickListener { if (connected) ble.send("MODE FREE") }
-        btnModeList.setOnClickListener { if (connected) ble.send("MODE LIST") }
-        btnModeScan.setOnClickListener { if (connected) ble.send("MODE SCAN") }
+        // Листаем режимы по кругу: Ручной → Список → Поиск → Ручной…
+        btnMode.setOnClickListener {
+            if (!connected) return@setOnClickListener
+            val next = (modeIndex.coerceAtLeast(0) + 1) % 3
+            ble.send("MODE " + modeCmd[next])
+        }
 
         btnAdd.setOnClickListener { if (connected) ble.send("SAVE") }
         btnDel.setOnClickListener { if (connected) ble.send("DEL") }
@@ -181,7 +177,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun connectTo(d: BluetoothDevice?) {
         if (d == null) { tvInfo.text = getString(R.string.no_device); return }
-        btnConnect.isEnabled = true
+        setConnState(1)
         currentMac = d.address
         ble.connect(d)
         ui.postDelayed({
@@ -189,26 +185,44 @@ class MainActivity : AppCompatActivity() {
         }, 8000)
     }
 
+    // Состояния единой кнопки соединения: 0 = Сканировать, 1 = Связь, 2 = Отключить
+    private fun setConnState(state: Int) {
+        when (state) {
+            0 -> {
+                btnConn.text = getString(R.string.btn_scan)
+                btnConn.setBackgroundColor(blueConn)
+                btnConn.isEnabled = true
+            }
+            1 -> {
+                btnConn.text = getString(R.string.connect_btn)
+                btnConn.setBackgroundColor(yellowConn)
+                btnConn.isEnabled = foundDevice != null
+            }
+            2 -> {
+                btnConn.text = getString(R.string.disconnect_btn)
+                btnConn.setBackgroundColor(pink)
+                btnConn.isEnabled = true
+            }
+        }
+    }
+
     private fun handleMessage(m: String) {
-        // частота: "FREQ=10010" из ответа на GET и из OK FREQ
         Regex("FREQ[= ](\\d+)").find(m)?.groupValues?.get(1)
             ?.toIntOrNull()?.let { showFreq(it) }
 
-        // громкость: "VOL=0" из GET или "VOL 20" из ответа на VOL
         Regex("VOL[= ](-?\\d+)").find(m)?.groupValues?.get(1)
             ?.toIntOrNull()?.let { showVol(it) }
 
         // режим из ответа на GET
         Regex("MODE=(\\w+)").find(m)?.let { sm ->
-            highlightMode(sm.groupValues[1])
+            applyMode(sm.groupValues[1])
         }
 
-        // подтверждение смены режима: "OK free", "OK list", "OK scanned", "OK volume"
-        Regex("^OK (free|list|scanned|volume)\\b").find(m)?.let { om ->
-            highlightMode(om.groupValues[1])
+        // подтверждение смены режима: "OK free", "OK list", "OK scanned"
+        Regex("^OK (free|list|scanned)\\b").find(m)?.let { om ->
+            applyMode(om.groupValues[1])
         }
 
-        // ответ на SAVE: "LIST <N>"
         Regex("^LIST (\\d+)$").find(m)?.let { lm ->
             tvInfo.text = getString(R.string.list_count, lm.groupValues[1].toInt())
         }
@@ -216,7 +230,6 @@ class MainActivity : AppCompatActivity() {
         if (m == "ERR MODE") tvInfo.text = getString(R.string.err_mode)
         if (m == "LIST EMPTY") tvInfo.text = getString(R.string.list_empty)
 
-        // RDS: "RDS=NAME=XXXXXXXX|TEXT=..."
         if (m.startsWith("RDS=")) {
             val name = Regex("NAME=([^|]*)").find(m)?.groupValues?.get(1)?.trim().orEmpty()
             val text = Regex("TEXT=(.*)").find(m)?.groupValues?.get(1)?.trim().orEmpty()
@@ -231,22 +244,47 @@ class MainActivity : AppCompatActivity() {
         pbVol.progress = ((vol.coerceIn(volMin, volMax) - volMin) * 100) / (volMax - volMin)
     }
 
-    private fun highlightMode(modeName: String) {
-        btnModeFree.setBackgroundColor(if (modeName == "free") green else gray)
-        btnModeList.setBackgroundColor(if (modeName == "list") green else gray)
-        btnModeScan.setBackgroundColor(if (modeName == "scanned") green else gray)
+    // Выставляет надпись/цвет кнопки режима и доступность «В список»/«Из списка»
+    private fun applyMode(modeName: String) {
+        val idx = when (modeName) {
+            "free" -> 0
+            "list" -> 1
+            "scanned" -> 2
+            else -> return
+        }
+        modeIndex = idx
+        btnMode.text = getString(when (idx) {
+            0 -> R.string.btn_mode_free
+            1 -> R.string.btn_mode_list
+            else -> R.string.btn_mode_scan
+        })
+        btnMode.setBackgroundColor(if (idx == 2) pink else green)
+        btnAdd.visibility = if (idx == 0) View.VISIBLE else View.GONE
+        btnDel.visibility = if (idx == 0) View.GONE else View.VISIBLE
+        btnAdd.isEnabled = connected
+        btnDel.isEnabled = connected
     }
 
     private fun resetIndicators() {
-        highlightMode("")
+        modeIndex = -1
+        btnMode.text = getString(R.string.btn_mode_free)
+        btnMode.setBackgroundColor(gray)
+        btnAdd.visibility = View.GONE
+        btnDel.visibility = View.GONE
     }
 
     private fun showFreq(f: Int) {
         tvFreq.text = getString(R.string.freq_fmt, f / 100, f % 100)
     }
 
-    private val green = Color.rgb(56, 142, 60)
+    // Палитра
+    private val blueConn = Color.rgb(21, 101, 192)    // Сканировать
+    private val yellowConn = Color.rgb(222, 170, 0)   // Связь
+    private val pink = Color.rgb(219, 88, 130)        // Отключить / Поиск
+    private val green = Color.rgb(56, 142, 60)        // Ручной / Список
     private val gray = Color.DKGRAY
+
+    private val modeCmd = arrayOf("FREE", "LIST", "SCAN")
 
     private fun neededPerms(): Array<String> = arrayOf(
         Manifest.permission.BLUETOOTH_SCAN,

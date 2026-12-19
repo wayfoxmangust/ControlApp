@@ -9,11 +9,11 @@
     <string name="btn_down">◀</string>
     <string name="btn_vol_up">Гром +</string>
     <string name="btn_vol_dn">Гром −</string>
-    <string name="btn_mode_free">Свободно</string>
-    <string name="btn_mode_list">Список</string>
-    <string name="btn_mode_scan">Поиск</string>
-    <string name="btn_add">В список</string>
-    <string name="btn_del">Из списка</string>
+    <string name="btn_mode_free">Ручной</string>
+    <string name="btn_mode_list">Сканированы</string>
+    <string name="btn_mode_scan">Список</string>
+    <string name="btn_add">Добавить в список</string>
+    <string name="btn_del">Удалить из списка</string>
 
     <!-- Статусы и сообщения -->
     <string name="scan_hint">Нажми «Сканировать»</string>
