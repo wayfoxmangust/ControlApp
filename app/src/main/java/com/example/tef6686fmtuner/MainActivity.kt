@@ -90,6 +90,19 @@ private fun parseFreq(s: String): Int? {            // "100.10" или "10010" -
 private fun parseFreqList(s: String): List<Int> =
     s.split(',').mapNotNull { it.trim().toIntOrNull() }
 
+// Громкость приёмника — в 0.1 дБ (-600..+240), приложение — шкала 0..100.
+// 0 приложения = -60 дБ (тишина), 100 = +24 дБ.
+private const val FW_VOL_MIN = -600
+private const val FW_VOL_MAX = 240
+
+private fun volFwToApp(v: Int): Int =
+    ((v - FW_VOL_MIN) * 100 / (FW_VOL_MAX - FW_VOL_MIN)).coerceIn(0, 100)
+
+private fun volAppToFw(v: Int): Int =
+    FW_VOL_MIN + v * (FW_VOL_MAX - FW_VOL_MIN) / 100
+
+// Режим 3 (volume) парсеру известен — приёмник может о нём сообщить по BLE,
+// но кнопкой в приложении он не выбирается
 private fun modeIndexOf(v: String): Int = when (v) {
     "list", "1" -> 1
     "scan", "scanned", "2" -> 2
@@ -121,8 +134,8 @@ private fun parseLine(line: String, ui: TunerUi) {
         return
     }
 
-    if (l.startsWith("VOL ")) {                     // ответ на команду VOL (через пробел)
-        l.substringAfter(' ').trim().toIntOrNull()?.let { ui.onVol(it) }
+    if (l.startsWith("VOL ")) {                     // ответ на команду VOL, десятые дБ
+        l.substringAfter(' ').trim().toIntOrNull()?.let { ui.onVol(volFwToApp(it)) }
         return
     }
 
@@ -149,12 +162,12 @@ private fun parseLine(line: String, ui: TunerUi) {
         return
     }
 
-    // --- строки-статусы из токенов: "MODE=free FREQ=10010", "VOL=0 LIST=3 SCAN=2" ---
+    // --- строки-статусы из токенов: "MODE=free FREQ=10010", "VOL=-450 LIST=3 SCAN=2" ---
     for (tok in l.split(' ', '\n')) {
         when {
             tok.startsWith("MODE=") -> ui.onMode(modeIndexOf(tok.removePrefix("MODE=")))
             tok.startsWith("FREQ=") -> parseFreq(tok.removePrefix("FREQ="))?.let { ui.onFreq10(it) }
-            tok.startsWith("VOL=")  -> tok.removePrefix("VOL=").toIntOrNull()?.let { ui.onVol(it) }
+            tok.startsWith("VOL=")  -> tok.removePrefix("VOL=").toIntOrNull()?.let { ui.onVol(volFwToApp(it)) }
             tok.startsWith("LIST=") -> tok.removePrefix("LIST=").toIntOrNull()?.let { ui.onListCount(it) }
             tok.startsWith("SCAN=") -> tok.removePrefix("SCAN=").toIntOrNull()?.let { ui.onScanCount(it) }
         }
@@ -184,7 +197,7 @@ fun TunerScreen() {
 
     var fm by remember { mutableIntStateOf(87) }
     var fk by remember { mutableIntStateOf(50) }
-    var vol by remember { mutableIntStateOf(0) }
+    var vol by remember { mutableIntStateOf(0) }        // шкала 0..100
     var rds by remember { mutableStateOf("") }
     var mode by remember { mutableIntStateOf(0) }
     var listCount by remember { mutableIntStateOf(0) }
@@ -315,7 +328,6 @@ fun TunerScreen() {
         when {
             !link -> gray
             mode == 2 -> pink
-            mode == 3 -> blue
             else -> green
         },
         label = "modeColor"
@@ -333,10 +345,11 @@ fun TunerScreen() {
     )
     val scanAlpha = if (scanning) scanPulse else 1f
 
+    // Кнопка режимов листает только free / list / scanned — режим громкости
+    // в прошивке остаётся, но на кнопку больше не попадает
     val modeLabel = when (mode) {
         1 -> R.string.btn_mode_list
         2 -> R.string.btn_mode_scan
-        3 -> R.string.btn_mode_vol
         else -> R.string.btn_mode_free
     }
 
@@ -426,13 +439,17 @@ fun TunerScreen() {
                 ) { Text(stringResource(R.string.btn_up)) }
             }
 
-            // Громкость — тоже крупные
+            // Громкость: команда с относительным шагом ±20 (2 дБ), как у валкодера.
+            // Прошивка трактует аргумент с "+"/"-" как относительный — так и шлём.
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 Button(
                     onClick = {
                         haptic.performHapticFeedback(HapticFeedbackType.LongPress)
                         if (!link) info = context.getString(R.string.err_mode)
-                        else { vol = (vol - 5).coerceAtLeast(0); ble.send("VOL $vol") }
+                        else {
+                            ble.send("VOL -20")
+                            vol = volFwToApp((volAppToFw(vol) - 20).coerceIn(FW_VOL_MIN, FW_VOL_MAX))
+                        }
                     },
                     modifier = Modifier
                         .weight(1f)
@@ -442,7 +459,10 @@ fun TunerScreen() {
                     onClick = {
                         haptic.performHapticFeedback(HapticFeedbackType.LongPress)
                         if (!link) info = context.getString(R.string.err_mode)
-                        else { vol = (vol + 5).coerceAtMost(100); ble.send("VOL $vol") }
+                        else {
+                            ble.send("VOL +20")
+                            vol = volFwToApp((volAppToFw(vol) + 20).coerceIn(FW_VOL_MIN, FW_VOL_MAX))
+                        }
                     },
                     modifier = Modifier
                         .weight(1f)
@@ -461,7 +481,7 @@ fun TunerScreen() {
                 onClick = {
                     haptic.performHapticFeedback(HapticFeedbackType.LongPress)
                     if (!link) info = context.getString(R.string.err_mode)
-                    else { mode = (mode + 1) % 4; ble.send("MODE $mode") }
+                    else { mode = (mode + 1) % 3; ble.send("MODE $mode") }
                 },
                 colors = ButtonDefaults.buttonColors(containerColor = modeColorAnim),
                 modifier = Modifier.fillMaxWidth(),
