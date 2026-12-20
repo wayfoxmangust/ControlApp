@@ -14,6 +14,7 @@
     <string name="btn_mode_scan">Скан-список</string>
     <string name="btn_add">Добавить в список</string>
     <string name="btn_del">Удалить из списка</string>
+    <string name="btn_mode_vol">ГРОМКОСТЬ</string>
 
     <!-- Статусы и сообщения -->
     <string name="scan_hint">Нажми «Сканировать»</string>

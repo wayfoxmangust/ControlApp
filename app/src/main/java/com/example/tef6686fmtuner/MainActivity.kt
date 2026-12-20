@@ -19,6 +19,7 @@ import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -27,6 +28,8 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -38,6 +41,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -57,6 +61,8 @@ import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 import androidx.core.view.WindowCompat
 import kotlinx.coroutines.delay
+import java.util.Calendar
+import java.util.Locale
 import kotlin.math.PI
 import kotlin.math.sin
 import kotlin.time.Duration.Companion.seconds
@@ -71,28 +77,102 @@ class MainActivity : ComponentActivity() {
 
 // ------------------------------------------------------------------ Парсер ответов ESP32
 
+private fun parseFreq(s: String): Int? {            // "100.10" или "10010" -> десятки кГц
+    if (s.contains('.')) {
+        val p = s.split('.')
+        val m = p.getOrNull(0)?.toIntOrNull() ?: return null
+        val k = p.getOrNull(1)?.padEnd(2, '0')?.take(2)?.toIntOrNull() ?: 0
+        return m * 100 + k
+    }
+    return s.toIntOrNull()
+}
+
+private fun parseFreqList(s: String): List<Int> =
+    s.split(',').mapNotNull { it.trim().toIntOrNull() }
+
+private fun modeIndexOf(v: String): Int = when (v) {
+    "list", "1" -> 1
+    "scan", "scanned", "2" -> 2
+    "vol", "volume", "3" -> 3
+    else -> 0
+}
+
 private fun parseLine(line: String, ui: TunerUi) {
+    val l = line.trim()
+    if (l.isEmpty()) return
+
+    // --- порционный протокол списков ---
     when {
-        line.startsWith("FREQ=") -> {
-            val p = line.removePrefix("FREQ=").trim().split('.')
-            val m = p.getOrNull(0)?.toIntOrNull() ?: return
-            val k = p.getOrNull(1)?.padEnd(2, '0')?.take(2)?.toIntOrNull() ?: 0
-            ui.onFreq(m, k)
+        l == "LIST=EMPTY" -> { ui.onListReset("LIST", 0); ui.onListDone("LIST"); return }
+        l == "SCAN=EMPTY" -> { ui.onListReset("SCAN", 0); ui.onListDone("SCAN"); return }
+        l == "LIST=E"     -> { ui.onListDone("LIST"); return }
+        l == "SCAN=E"     -> { ui.onListDone("SCAN"); return }
+        l.startsWith("LIST=N:") -> { ui.onListReset("LIST", l.removePrefix("LIST=N:").toIntOrNull() ?: 0); return }
+        l.startsWith("SCAN=N:") -> { ui.onListReset("SCAN", l.removePrefix("SCAN=N:").toIntOrNull() ?: 0); return }
+        l.startsWith("LIST=D:") -> { ui.onListChunk("LIST", parseFreqList(l.removePrefix("LIST=D:"))); return }
+        l.startsWith("SCAN=D:") -> { ui.onListChunk("SCAN", parseFreqList(l.removePrefix("SCAN=D:"))); return }
+    }
+
+    if (l.startsWith("RDS=")) {
+        val body = l.removePrefix("RDS=")
+        val name = body.substringAfter("NAME=", "").substringBefore("|TEXT=").trim()
+        val text = body.substringAfter("TEXT=", "").trim()
+        ui.onRds(if (text.isEmpty()) name else "$name  $text")
+        return
+    }
+
+    if (l.startsWith("VOL ")) {                     // ответ на команду VOL (через пробел)
+        l.substringAfter(' ').trim().toIntOrNull()?.let { ui.onVol(it) }
+        return
+    }
+
+    if (l.startsWith("OK ")) {                      // OK list 3/50 | OK FREQ 10010 | OK GOTO ...
+        val rest = l.removePrefix("OK ")
+        val first = rest.substringBefore(' ')
+        when (first) {
+            "free", "list", "scan", "scanned", "vol", "volume" -> ui.onMode(modeIndexOf(first))
+            "FREQ", "GOTO" -> parseFreq(rest.substringAfter(' ', ""))?.let { ui.onFreq10(it) }
         }
-        line.startsWith("VOL=") -> line.removePrefix("VOL=").toIntOrNull()?.let { ui.onVol(it) }
-        line.startsWith("RDS=") -> ui.onRds(line.removePrefix("RDS="))
-        line.startsWith("MODE=") -> line.removePrefix("MODE=").toIntOrNull()?.let { ui.onMode(it) }
-        line.startsWith("LIST=") -> line.removePrefix("LIST=").toIntOrNull()?.let { ui.onList(it) }
+        val cnt = rest.substringAfter(' ', "")
+        if (cnt.contains('/')) {                    // "3/50" после имени режима
+            val total = cnt.substringAfter('/').toIntOrNull()
+            if (total != null) {
+                if (first == "scan" || first == "scanned") ui.onScanCount(total)
+                else if (first == "list") ui.onListCount(total)
+            }
+        }
+        return
+    }
+
+    if (l.startsWith("ERR ") || l == "SCAN STARTED" || l.startsWith("BUSY")) {
+        ui.onInfo(l)
+        return
+    }
+
+    // --- строки-статусы из токенов: "MODE=free FREQ=10010", "VOL=0 LIST=3 SCAN=2" ---
+    for (tok in l.split(' ', '\n')) {
+        when {
+            tok.startsWith("MODE=") -> ui.onMode(modeIndexOf(tok.removePrefix("MODE=")))
+            tok.startsWith("FREQ=") -> parseFreq(tok.removePrefix("FREQ="))?.let { ui.onFreq10(it) }
+            tok.startsWith("VOL=")  -> tok.removePrefix("VOL=").toIntOrNull()?.let { ui.onVol(it) }
+            tok.startsWith("LIST=") -> tok.removePrefix("LIST=").toIntOrNull()?.let { ui.onListCount(it) }
+            tok.startsWith("SCAN=") -> tok.removePrefix("SCAN=").toIntOrNull()?.let { ui.onScanCount(it) }
+        }
     }
 }
 
 // Прокидка состояний наружу, чтобы parseLine не зависел от Compose
 private class TunerUi(
-    val onFreq: (Int, Int) -> Unit,
+    val onFreq10: (Int) -> Unit,
     val onVol: (Int) -> Unit,
     val onRds: (String) -> Unit,
     val onMode: (Int) -> Unit,
-    val onList: (Int) -> Unit
+    val onListCount: (Int) -> Unit,
+    val onScanCount: (Int) -> Unit,
+    val onListReset: (String, Int) -> Unit,
+    val onListChunk: (String, List<Int>) -> Unit,
+    val onListDone: (String) -> Unit,
+    val onInfo: (String) -> Unit
 )
 
 @SuppressLint("LocalContextGetResourceValueCall")
@@ -108,9 +188,14 @@ fun TunerScreen() {
     var rds by remember { mutableStateOf("") }
     var mode by remember { mutableIntStateOf(0) }
     var listCount by remember { mutableIntStateOf(0) }
+    var scanCount by remember { mutableIntStateOf(0) }
     var link by remember { mutableStateOf(false) }
     var scanning by remember { mutableStateOf(false) }
     var info by remember { mutableStateOf(context.getString(R.string.scan_hint)) }
+
+    // содержимое списков, принятое с приёмника
+    val listStations = remember { mutableStateListOf<Int>() }
+    val scanStations = remember { mutableStateListOf<Int>() }
 
     // устройство и флаги для переподключения
     var device by remember { mutableStateOf<BluetoothDevice?>(null) }
@@ -119,11 +204,20 @@ fun TunerScreen() {
 
     val uiState = remember {
         TunerUi(
-            onFreq = { m, k -> fm = m; fk = k },
+            onFreq10 = { f -> fm = f / 100; fk = f % 100 },
             onVol = { vol = it },
             onRds = { rds = it },
             onMode = { mode = it },
-            onList = { listCount = it }
+            onListCount = { listCount = it },
+            onScanCount = { scanCount = it },
+            onListReset = { tag, _ ->
+                (if (tag == "LIST") listStations else scanStations).clear()
+            },
+            onListChunk = { tag, chunk ->
+                (if (tag == "LIST") listStations else scanStations).addAll(chunk)
+            },
+            onListDone = { /* список собран — UI уже обновлён порциями */ },
+            onInfo = { info = it }
         )
     }
 
@@ -148,7 +242,16 @@ fun TunerScreen() {
         ble.onMessage = { line -> parseLine(line, uiState) }
         ble.onConnected = { up ->
             link = up
-            if (up) ble.send("GET")
+            if (up) {
+                val c = Calendar.getInstance()
+                ble.send(String.format(
+                    Locale.US,
+                    "TIME=%04d-%02d-%02d %02d:%02d:%02d",
+                    c.get(Calendar.YEAR), c.get(Calendar.MONTH) + 1, c.get(Calendar.DAY_OF_MONTH),
+                    c.get(Calendar.HOUR_OF_DAY), c.get(Calendar.MINUTE), c.get(Calendar.SECOND)))
+                ble.send("GET")
+                ble.send("LISTS?")
+            }
         }
         ble.onDeviceFound = { d ->
             val name = try { d.name } catch (_: SecurityException) { null }
@@ -185,6 +288,24 @@ fun TunerScreen() {
         }
     }
 
+    // Запрос списков: при входе в list — один раз, в scanned — опрос каждые 3 с
+    // (чтобы догнать список, когда скан на приёмнике завершится)
+    LaunchedEffect(link, mode) {
+        if (!link) return@LaunchedEffect
+        when (mode) {
+            1 -> ble.send("LIST?")
+            2 -> while (true) { ble.send("SCAN?"); delay(3.seconds) }
+        }
+    }
+
+    fun tapStation(freq: Int) {
+        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+        if (!link) { info = context.getString(R.string.err_mode); return }
+        ble.send("GOTO $freq")
+        fm = freq / 100
+        fk = freq % 100
+    }
+
     val pink = Color(0xFFE91E63)
     val green = Color(0xFF4CAF50)
     val gray = Color(0xFF9E9E9E)
@@ -194,6 +315,7 @@ fun TunerScreen() {
         when {
             !link -> gray
             mode == 2 -> pink
+            mode == 3 -> blue
             else -> green
         },
         label = "modeColor"
@@ -214,6 +336,7 @@ fun TunerScreen() {
     val modeLabel = when (mode) {
         1 -> R.string.btn_mode_list
         2 -> R.string.btn_mode_scan
+        3 -> R.string.btn_mode_vol
         else -> R.string.btn_mode_free
     }
 
@@ -338,7 +461,7 @@ fun TunerScreen() {
                 onClick = {
                     haptic.performHapticFeedback(HapticFeedbackType.LongPress)
                     if (!link) info = context.getString(R.string.err_mode)
-                    else { mode = (mode + 1) % 3; ble.send("MODE $mode") }
+                    else { mode = (mode + 1) % 4; ble.send("MODE $mode") }
                 },
                 colors = ButtonDefaults.buttonColors(containerColor = modeColorAnim),
                 modifier = Modifier.fillMaxWidth(),
@@ -349,27 +472,79 @@ fun TunerScreen() {
                 Button(
                     onClick = {
                         haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                        if (!link || mode == 0) info = context.getString(R.string.err_mode)
-                        else ble.send("ADD")
+                        if (!link || mode == 0 || mode == 3) info = context.getString(R.string.err_mode)
+                        else { ble.send("SAVE"); ble.send("LIST?") }
                     },
                     modifier = Modifier.weight(1f)
                 ) { Text(stringResource(R.string.btn_add)) }
                 Button(
                     onClick = {
                         haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                        if (!link || mode == 0) info = context.getString(R.string.err_mode)
-                        else if (listCount <= 0) info = context.getString(R.string.list_empty)
-                        else ble.send("DEL")
+                        if (!link || mode == 0 || mode == 3) info = context.getString(R.string.err_mode)
+                        else if ((if (mode == 2) scanCount else listCount) <= 0)
+                            info = context.getString(R.string.list_empty)
+                        else {
+                            ble.send("DEL")
+                            ble.send(if (mode == 2) "SCAN?" else "LIST?")
+                        }
                     },
                     modifier = Modifier.weight(1f)
                 ) { Text(stringResource(R.string.btn_del)) }
             }
 
             Text(
-                text = stringResource(R.string.list_count, listCount),
+                text = stringResource(R.string.list_count, if (mode == 2) scanCount else listCount),
                 fontSize = 13.sp,
                 color = Color(0xFF616161)
             )
+
+            // ---- Список станций: тап настраивает приёмник ----
+            if (mode == 1 || mode == 2) {
+                val stations = if (mode == 1) listStations else scanStations
+                if (stations.isEmpty()) {
+                    Text(
+                        text = if (mode == 2) "Сканирование... список появится по завершении"
+                        else "Список пуст",
+                        fontSize = 13.sp,
+                        color = Color(0xFF9E9E9E)
+                    )
+                } else {
+                    LazyColumn(
+                        Modifier
+                            .fillMaxWidth()
+                            .weight(1f, fill = false)
+                    ) {
+                        itemsIndexed(stations) { i, f ->
+                            val active = f == fm * 100 + fk
+                            Row(
+                                Modifier
+                                    .fillMaxWidth()
+                                    .clickable { tapStation(f) }
+                                    .padding(horizontal = 12.dp, vertical = 6.dp),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    text = "${i + 1}",
+                                    fontSize = 14.sp,
+                                    color = gray
+                                )
+                                Text(
+                                    text = String.format(Locale.US, "%.2f МГц", f / 100.0),
+                                    fontSize = 20.sp,
+                                    fontWeight = if (active) FontWeight.Bold else FontWeight.Normal,
+                                    color = if (active) pink else Color(0xFF212121)
+                                )
+                                Text(
+                                    text = if (active) "▶" else "",
+                                    fontSize = 16.sp,
+                                    color = pink
+                                )
+                            }
+                        }
+                    }
+                }
+            }
 
             Text(
                 text = info,
