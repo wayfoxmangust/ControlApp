@@ -34,4 +34,5 @@
     <!-- Прочее -->
     <string name="dash">—</string>
     <string name="freq_fmt">%1$02d.%2$02d</string>
+
 </resources>

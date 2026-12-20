@@ -129,6 +129,8 @@ class BleManager(context: Context) {
                 }
                 BluetoothProfile.STATE_DISCONNECTED -> {
                     subscribed = false
+                    try { g.close() } catch (_: Exception) {}
+                    gatt = null
                     ui {
                         onConnected?.invoke(false)
                         onLog?.invoke("Разъединение")

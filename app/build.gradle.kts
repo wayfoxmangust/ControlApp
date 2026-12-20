@@ -21,7 +21,8 @@ android {
         release {
             optimization {
                 enable = true
-                packageScope = setOf("com.example.tef6686fmtuner.**")            }
+                packageScope = setOf("com.example.tef6686fmtuner.**")
+            }
         }
     }
     compileOptions {
@@ -29,22 +30,11 @@ android {
         targetCompatibility = JavaVersion.VERSION_11
     }
     buildFeatures {
-        viewBinding = true
         compose = true
     }
 }
 
 dependencies {
-    // Views (остатки шаблона — пока нужны для сборки)
-    implementation(libs.androidx.activity.ktx)
-    implementation(libs.androidx.appcompat)
-    implementation(libs.androidx.constraintlayout)
-    implementation(libs.androidx.core.ktx)
-    implementation(libs.androidx.navigation.fragment.ktx)
-    implementation(libs.androidx.navigation.ui.ktx)
-    implementation(libs.material)
-
-    // Compose (интерфейс пульта)
     implementation(platform(libs.androidx.compose.bom))
     implementation(libs.androidx.activity.compose)
     implementation(libs.androidx.compose.material3)
