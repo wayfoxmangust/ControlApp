@@ -606,9 +606,9 @@ fun SinWavesBackground() {
             label = "p$i"
         )
     }
-    val colors = listOf(Color(0x4D4FC3F9), Color(0x3D2196F3), Color(0x3379DAF7))
-    val amps = listOf(112f, 176f, 72f)
-    val lens = listOf(220f, 360f, 140f)
+    val colors = listOf(Color(0x8C4FC3F9), Color(0x732196F3), Color(0x6679DAF7))
+    val amps = listOf(200f, 176f, 200f)
+    val lens = listOf(1500f, 1080f, 2000f)
     val yBase = listOf(0.30f, 0.55f, 0.75f)
 
     Canvas(Modifier.fillMaxSize()) {
