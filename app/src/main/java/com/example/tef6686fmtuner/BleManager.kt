@@ -41,9 +41,6 @@ class BleManager(context: Context) {
 
     private fun ui(block: () -> Unit) = scope.launch { block() }
 
-    fun remoteDevice(mac: String): BluetoothDevice =
-        bt.adapter!!.getRemoteDevice(mac)
-
     fun startScan() {
         try {
             val bleScanner = bt.adapter?.bluetoothLeScanner
@@ -67,6 +64,10 @@ class BleManager(context: Context) {
         }
     }
 
+    // Старые перегрузки connectGatt deprecated в API 37, но для API 33..36 это
+    // единственный доступный вариант (замена — BluetoothGattConnectionSettings —
+    // появилась только в 37). mainHandler обязателен: без него колбэки приходят
+    // с binder-потока, а не с главного.
     @Suppress("DEPRECATION")
     fun connect(device: BluetoothDevice) {
         try {
@@ -189,6 +190,7 @@ class BleManager(context: Context) {
             }
         }
 
+        // API 33+: значение приходит аргументом
         override fun onCharacteristicChanged(
             g: BluetoothGatt,
             characteristic: BluetoothGattCharacteristic,
