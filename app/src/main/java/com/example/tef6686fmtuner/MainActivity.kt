@@ -114,12 +114,13 @@ private fun parseLine(line: String, ui: TunerUi) {
     val l = line.trim()
     if (l.isEmpty()) return
 
-    // --- порционный протокол списков ---
+    // --- порционный протокол списков и пуш завершения скана ---
     when {
         l == "LIST=EMPTY" -> { ui.onListReset("LIST", 0); ui.onListDone("LIST"); return }
         l == "SCAN=EMPTY" -> { ui.onListReset("SCAN", 0); ui.onListDone("SCAN"); return }
         l == "LIST=E"     -> { ui.onListDone("LIST"); return }
         l == "SCAN=E"     -> { ui.onListDone("SCAN"); return }
+        l == "SCAN DONE"  -> { ui.onScanDone(); return }
         l.startsWith("LIST=N:") -> { ui.onListReset("LIST", l.removePrefix("LIST=N:").toIntOrNull() ?: 0); return }
         l.startsWith("SCAN=N:") -> { ui.onListReset("SCAN", l.removePrefix("SCAN=N:").toIntOrNull() ?: 0); return }
         l.startsWith("LIST=D:") -> { ui.onListChunk("LIST", parseFreqList(l.removePrefix("LIST=D:"))); return }
@@ -185,7 +186,8 @@ private class TunerUi(
     val onListReset: (String, Int) -> Unit,
     val onListChunk: (String, List<Int>) -> Unit,
     val onListDone: (String) -> Unit,
-    val onInfo: (String) -> Unit
+    val onInfo: (String) -> Unit,
+    val onScanDone: () -> Unit          // пуш "SCAN DONE": скан на приёмнике завершён
 )
 
 @SuppressLint("LocalContextGetResourceValueCall")
@@ -205,6 +207,9 @@ fun TunerScreen() {
     var link by remember { mutableStateOf(false) }
     var scanning by remember { mutableStateOf(false) }
     var info by remember { mutableStateOf(context.getString(R.string.scan_hint)) }
+
+    // пуш SCAN DONE получен: список SCAN на приёмнике финален
+    var fwScanDone by remember { mutableStateOf(false) }
 
     // содержимое списков, принятое с приёмника
     val listStations = remember { mutableStateListOf<Int>() }
@@ -230,7 +235,11 @@ fun TunerScreen() {
                 (if (tag == "LIST") listStations else scanStations).addAll(chunk)
             },
             onListDone = { /* список собран — UI уже обновлён порциями */ },
-            onInfo = { info = it }
+            onInfo = { info = it },
+            onScanDone = {
+                fwScanDone = true
+                info = context.getString(R.string.scan_done)
+            }
         )
     }
 
@@ -302,12 +311,18 @@ fun TunerScreen() {
     }
 
     // Запрос списков: при входе в list — один раз, в scanned — опрос каждые 3 с
-    // (чтобы догнать список, когда скан на приёмнике завершится)
+    // до пуша "SCAN DONE" (список догоняется, пока скан на приёмнике идёт)
     LaunchedEffect(link, mode) {
         if (!link) return@LaunchedEffect
         when (mode) {
             1 -> ble.send("LIST?")
-            2 -> while (true) { ble.send("SCAN?"); delay(3.seconds) }
+            2 -> {
+                fwScanDone = false               // новый вход в scanned — сброс флага
+                while (!fwScanDone) {
+                    ble.send("SCAN?")
+                    delay(3.seconds)
+                }
+            }
         }
     }
 
@@ -345,11 +360,12 @@ fun TunerScreen() {
     )
     val scanAlpha = if (scanning) scanPulse else 1f
 
-    // Кнопка режимов листает только free / list / scanned — режим громкости
-    // в прошивке остаётся, но на кнопку больше не попадает
+    // Подпись кнопки режимов: листаем free / list / scanned, режим 3 (volume)
+    // кнопкой не выбирается, но приёмник может в нём находиться — подпись честная
     val modeLabel = when (mode) {
         1 -> R.string.btn_mode_list
         2 -> R.string.btn_mode_scan
+        3 -> R.string.btn_mode_vol
         else -> R.string.btn_mode_free
     }
 
@@ -477,11 +493,18 @@ fun TunerScreen() {
                     .height(8.dp)
             )
 
+            // Листание режимов: free -> list -> scanned -> free, режим volume (3)
+            // не выбирается кнопкой — им управляет валкодер на приёмнике
             Button(
                 onClick = {
                     haptic.performHapticFeedback(HapticFeedbackType.LongPress)
                     if (!link) info = context.getString(R.string.err_mode)
-                    else { mode = (mode + 1) % 3; ble.send("MODE $mode") }
+                    else {
+                        var next = (mode + 1) % 4
+                        if (next == 3) next = 0
+                        mode = next
+                        ble.send("MODE $next")
+                    }
                 },
                 colors = ButtonDefaults.buttonColors(containerColor = modeColorAnim),
                 modifier = Modifier.fillMaxWidth(),
@@ -489,10 +512,11 @@ fun TunerScreen() {
             ) { Text(stringResource(modeLabel)) }
 
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                // SAVE работает из любого режима — прошивка v1.3 это умеет
                 Button(
                     onClick = {
                         haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                        if (!link || mode == 0 || mode == 3) info = context.getString(R.string.err_mode)
+                        if (!link || mode == 3) info = context.getString(R.string.err_mode)
                         else { ble.send("SAVE"); ble.send("LIST?") }
                     },
                     modifier = Modifier.weight(1f)
@@ -523,8 +547,11 @@ fun TunerScreen() {
                 val stations = if (mode == 1) listStations else scanStations
                 if (stations.isEmpty()) {
                     Text(
-                        text = if (mode == 2) "Сканирование... список появится по завершении"
-                        else "Список пуст",
+                        text = when {
+                            mode == 2 && fwScanDone -> "Скан завершён: станций не найдено"
+                            mode == 2               -> "Сканирование... список появится по завершении"
+                            else                    -> "Список пуст"
+                        },
                         fontSize = 13.sp,
                         color = Color(0xFF9E9E9E)
                     )
