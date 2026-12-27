@@ -21,7 +21,7 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
@@ -30,6 +30,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -63,6 +64,7 @@ import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 import androidx.core.view.WindowCompat
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import java.util.Calendar
 import java.util.Locale
 import kotlin.math.PI
@@ -79,14 +81,15 @@ class MainActivity : ComponentActivity() {
 
 // ------------------------------------------------------------------ Парсер ответов ESP32
 
-private fun parseFreq(s: String): Int? {            // "100.10" или "10010" -> десятки кГц
-    if (s.contains('.')) {
-        val p = s.split('.')
+private fun parseFreq(s: String): Int? {            // "100.10", "100,10" или "10010" -> десятки кГц
+    val t = s.trim().replace(',', '.').substringBefore(' ')
+    if (t.contains('.')) {
+        val p = t.split('.')
         val m = p.getOrNull(0)?.toIntOrNull() ?: return null
         val k = p.getOrNull(1)?.padEnd(2, '0')?.take(2)?.toIntOrNull() ?: 0
         return m * 100 + k
     }
-    return s.toIntOrNull()
+    return t.toIntOrNull()
 }
 
 private fun parseFreqList(s: String): List<Int> =
@@ -105,11 +108,25 @@ private fun volAppToFw(v: Int): Int =
 
 // Режим 3 (volume) парсеру известен — приёмник может о нём сообщить по BLE,
 // но кнопкой в приложении он не выбирается
-private fun modeIndexOf(v: String): Int = when (v) {
+private fun modeIndexOf(v: String): Int = when (v.lowercase()) {
     "list", "1" -> 1
     "scan", "scanned", "2" -> 2
     "vol", "volume", "3" -> 3
     else -> 0
+}
+
+// Разбор строк-статусов с токенами — общий для обычных пушей и ответов OK,
+// чтобы частота/режим внутри "OK UP FREQ=..." не терялись
+private fun parseTokens(s: String, ui: TunerUi) {
+    for (tok in s.split(' ', '\n')) {
+        when {
+            tok.startsWith("MODE=") -> ui.onMode(modeIndexOf(tok.removePrefix("MODE=")))
+            tok.startsWith("FREQ=") -> parseFreq(tok.removePrefix("FREQ="))?.let { ui.onFreq10(it) }
+            tok.startsWith("VOL=")  -> tok.removePrefix("VOL=").toIntOrNull()?.let { ui.onVol(volFwToApp(it)) }
+            tok.startsWith("LIST=") -> tok.removePrefix("LIST=").toIntOrNull()?.let { ui.onListCount(it) }
+            tok.startsWith("SCAN=") -> tok.removePrefix("SCAN=").toIntOrNull()?.let { ui.onScanCount(it) }
+        }
+    }
 }
 
 private fun parseLine(line: String, ui: TunerUi) {
@@ -143,21 +160,25 @@ private fun parseLine(line: String, ui: TunerUi) {
         return
     }
 
-    if (l.startsWith("OK ")) {                      // OK list 3/50 | OK FREQ 10010 | OK GOTO ...
+    if (l.startsWith("OK ")) {                      // OK list 3/50 FREQ=10010 | OK FREQ 10010 | OK GOTO 10010
         val rest = l.removePrefix("OK ")
-        val first = rest.substringBefore(' ')
+        val first = rest.substringBefore(' ').lowercase()
         when (first) {
             "free", "list", "scan", "scanned", "vol", "volume" -> ui.onMode(modeIndexOf(first))
-            "FREQ", "GOTO" -> parseFreq(rest.substringAfter(' ', ""))?.let { ui.onFreq10(it) }
+            "FREQ", "GOTO", "UP", "DOWN" ->
+                parseFreq(rest.substringAfter(' ', ""))?.let { ui.onFreq10(it) }
         }
-        val cnt = rest.substringAfter(' ', "")
-        if (cnt.contains('/')) {                    // "3/50" после имени режима
+        // счётчик списка: токен вида "3/50" — после v109 ответ содержит ещё и FREQ=,
+        // поэтому ищем токен со слэшем по всему остатку, а не "всё после первого слова"
+        val cnt = rest.split(' ').firstOrNull { it.contains('/') } ?: ""
+        if (cnt.isNotEmpty()) {
             val total = cnt.substringAfter('/').toIntOrNull()
             if (total != null) {
                 if (first == "scan" || first == "scanned") ui.onScanCount(total)
                 else if (first == "list") ui.onListCount(total)
             }
         }
+        parseTokens(rest, ui)                       // статус внутри OK-ответа не теряем
         return
     }
 
@@ -167,15 +188,7 @@ private fun parseLine(line: String, ui: TunerUi) {
     }
 
     // --- строки-статусы из токенов: "MODE=free FREQ=10010", "VOL=-450 LIST=3 SCAN=2" ---
-    for (tok in l.split(' ', '\n')) {
-        when {
-            tok.startsWith("MODE=") -> ui.onMode(modeIndexOf(tok.removePrefix("MODE=")))
-            tok.startsWith("FREQ=") -> parseFreq(tok.removePrefix("FREQ="))?.let { ui.onFreq10(it) }
-            tok.startsWith("VOL=")  -> tok.removePrefix("VOL=").toIntOrNull()?.let { ui.onVol(volFwToApp(it)) }
-            tok.startsWith("LIST=") -> tok.removePrefix("LIST=").toIntOrNull()?.let { ui.onListCount(it) }
-            tok.startsWith("SCAN=") -> tok.removePrefix("SCAN=").toIntOrNull()?.let { ui.onScanCount(it) }
-        }
-    }
+    parseTokens(l, ui)
 }
 
 // Прокидка состояний наружу, чтобы parseLine не зависел от Compose
@@ -214,6 +227,9 @@ fun TunerScreen() {
     // пуш SCAN DONE получен: список SCAN на приёмнике финален
     var fwScanDone by remember { mutableStateOf(false) }
 
+    // пуш SCAN STARTED: скан запущен на приёмнике — перезапуск опроса
+    var scanPollEpoch by remember { mutableIntStateOf(0) }
+
     // содержимое списков, принятое с приёмника
     val listStations = remember { mutableStateListOf<Int>() }
     val scanStations = remember { mutableStateListOf<Int>() }
@@ -242,14 +258,23 @@ fun TunerScreen() {
             onMode = { mode = it },
             onListCount = { listCount = it },
             onScanCount = { scanCount = it },
-            onListReset = { tag, _ ->
-                (if (tag == "LIST") listStations else scanStations).clear()
+            onListReset = { tag, n ->
+                // заголовок порции несёт счётчик — обновляем его здесь тоже,
+                // чтобы счётчик не оставался нулевым до первого OK
+                if (tag == "LIST") { listStations.clear(); listCount = n }
+                else               { scanStations.clear(); scanCount = n }
             },
             onListChunk = { tag, chunk ->
                 (if (tag == "LIST") listStations else scanStations).addAll(chunk)
             },
             onListDone = { /* список собран — UI уже обновлён порциями */ },
-            onInfo = { info = it },
+            onInfo = {
+                info = it
+                if (it == "SCAN STARTED") {        // скан запущен кнопкой на приёмнике
+                    fwScanDone = false
+                    scanPollEpoch++
+                }
+            },
             onScanDone = {
                 fwScanDone = true
                 info = context.getString(R.string.scan_done)
@@ -326,14 +351,15 @@ fun TunerScreen() {
     }
 
     // Запрос списков: при входе в list — один раз, в scanned — опрос каждые 3 с
-    // до пуша "SCAN DONE" (список догоняется, пока скан на приёмнике идёт)
-    LaunchedEffect(link, mode) {
+    // до пуша "SCAN DONE". scanPollEpoch перезапускает опрос, когда скан
+    // запущен прямо на приёмнике (пуш SCAN STARTED).
+    LaunchedEffect(link, mode, scanPollEpoch) {
         if (!link) return@LaunchedEffect
         when (mode) {
             1 -> ble.send("LIST?")
             2 -> {
                 fwScanDone = false               // новый вход в scanned — сброс флага
-                while (!fwScanDone) {
+                while (isActive && link && !fwScanDone) {
                     ble.send("SCAN?")
                     delay(3.seconds)
                 }
@@ -384,11 +410,16 @@ fun TunerScreen() {
         else -> R.string.btn_mode_free
     }
 
-    Box(
+    BoxWithConstraints(
         Modifier
             .fillMaxSize()
             .background(Color.White)
     ) {
+        // Адаптивный масштаб: база 360 dp (телефон). На планшете элементы растут,
+        // на телефоне остаются компактными.
+        val scale = (maxWidth / 360.dp).coerceIn(0.9f, 1.8f)
+        val btnHeight = (72 * scale).dp          // крупные кнопки: на 25% ниже прежних 96.dp
+
         SinWavesBackground()
 
         Column(
@@ -435,7 +466,7 @@ fun TunerScreen() {
                     modifier = Modifier
                         .weight(1f)
                         .alpha(scanAlpha)
-                ) { Text(stringResource(R.string.btn_scan)) }
+                ) { AutoSizeText(stringResource(R.string.btn_scan), 14f) }
             }
 
             Text(
@@ -449,8 +480,8 @@ fun TunerScreen() {
             FreqDisplay(stringResource(R.string.freq_fmt, fm, fk))
 
             // Управление частотой — крупные кнопки. После команды запрашиваем
-            // состояние: ответ OK на UP/DOWN в list/scanned не содержит частоты,
-            // GET вернёт "MODE=... FREQ=..." и подсветка списка догонит приёмник
+            // состояние: ответ OK на UP/DOWN в list/scanned содержит FREQ=,
+            // подсветка списка догоняет приёмник без повторного GET
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 Button(
                     onClick = {
@@ -460,7 +491,7 @@ fun TunerScreen() {
                     },
                     modifier = Modifier
                         .weight(1f)
-                        .height(96.dp)
+                        .height(btnHeight)
                 ) { Text(stringResource(R.string.btn_down)) }
                 Button(
                     onClick = {
@@ -470,7 +501,7 @@ fun TunerScreen() {
                     },
                     modifier = Modifier
                         .weight(1f)
-                        .height(96.dp)
+                        .height(btnHeight)
                 ) { Text(stringResource(R.string.btn_up)) }
             }
 
@@ -488,7 +519,7 @@ fun TunerScreen() {
                     },
                     modifier = Modifier
                         .weight(1f)
-                        .height(96.dp)
+                        .height(btnHeight)
                 ) { Text(stringResource(R.string.btn_vol_dn)) }
                 Button(
                     onClick = {
@@ -501,7 +532,7 @@ fun TunerScreen() {
                     },
                     modifier = Modifier
                         .weight(1f)
-                        .height(96.dp)
+                        .height(btnHeight)
                 ) { Text(stringResource(R.string.btn_vol_up)) }
             }
 
@@ -528,7 +559,7 @@ fun TunerScreen() {
                 colors = ButtonDefaults.buttonColors(containerColor = modeColorAnim),
                 modifier = Modifier.fillMaxWidth(),
                 shape = RoundedCornerShape(12.dp)
-            ) { Text(stringResource(modeLabel)) }
+            ) { AutoSizeText(stringResource(modeLabel), 16f) }
 
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 // SAVE работает из любого режима — прошивка v1.3 это умеет
@@ -565,12 +596,22 @@ fun TunerScreen() {
             //      После частоты — имя станции из RDS, если оно известно ----
             if (mode == 1 || mode == 2) {
                 val stations = if (mode == 1) listStations else scanStations
+                val listState = rememberLazyListState()
+
+                // при смене станции кнопками UP/DOWN катаем список так,
+                // чтобы активная строка была видна
+                LaunchedEffect(mode, fm, fk) {
+                    val active = if (mode == 1) listStations else scanStations
+                    val i = active.indexOf(fm * 100 + fk)
+                    if (i >= 0) listState.animateScrollToItem(i)
+                }
+
                 if (stations.isEmpty()) {
                     Text(
-                        text = when {
-                            mode == 2 && fwScanDone -> "Скан завершён: станций не найдено"
-                            mode == 2               -> "Сканирование... список появится по завершении"
-                            else                    -> "Список пуст"
+                        text = when (mode) {
+                            2 -> if (fwScanDone) "Скан завершён: станций не найдено"
+                            else "Сканирование... список появится по завершении"
+                            else -> "Список пуст"
                         },
                         fontSize = 13.sp,
                         color = Color(0xFF9E9E9E)
@@ -579,7 +620,8 @@ fun TunerScreen() {
                     LazyColumn(
                         Modifier
                             .fillMaxWidth()
-                            .weight(1f, fill = false)
+                            .weight(1f, fill = false),
+                        state = listState
                     ) {
                         itemsIndexed(stations) { i, f ->
                             val active = f == fm * 100 + fk
@@ -646,6 +688,21 @@ fun FreqDisplay(freqText: String) {
             // Если текст не влезает — уменьшаем шагами по 4sp, пока не поместится
             if (result.hasVisualOverflow && fontSize > 48f) fontSize -= 4f
         }
+    )
+}
+
+// Текст с автоподгоном: уменьшает шрифт, пока не поместится в одну строку.
+// Применяется на кнопках с длинными подписями («Сканировать», названия режимов),
+// чтобы на узких экранах текст не переносился на вторую строку.
+@Composable
+fun AutoSizeText(text: String, base: Float) {
+    var size by remember { mutableFloatStateOf(base) }
+    Text(
+        text = text,
+        fontSize = size.sp,
+        maxLines = 1,
+        softWrap = false,
+        onTextLayout = { r -> if (r.hasVisualOverflow && size > 9f) size -= 1f }
     )
 }
 
