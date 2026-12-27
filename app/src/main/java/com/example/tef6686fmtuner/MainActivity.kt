@@ -42,6 +42,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateListOf
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -56,6 +57,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
@@ -120,6 +122,7 @@ private fun parseLine(line: String, ui: TunerUi) {
         l == "SCAN=EMPTY" -> { ui.onListReset("SCAN", 0); ui.onListDone("SCAN"); return }
         l == "LIST=E"     -> { ui.onListDone("LIST"); return }
         l == "SCAN=E"     -> { ui.onListDone("SCAN"); return }
+        l == "SCAN IDLE" -> { ui.onScanDone(); return }
         l == "SCAN DONE"  -> { ui.onScanDone(); return }
         l.startsWith("LIST=N:") -> { ui.onListReset("LIST", l.removePrefix("LIST=N:").toIntOrNull() ?: 0); return }
         l.startsWith("SCAN=N:") -> { ui.onListReset("SCAN", l.removePrefix("SCAN=N:").toIntOrNull() ?: 0); return }
@@ -131,7 +134,7 @@ private fun parseLine(line: String, ui: TunerUi) {
         val body = l.removePrefix("RDS=")
         val name = body.substringAfter("NAME=", "").substringBefore("|TEXT=").trim()
         val text = body.substringAfter("TEXT=", "").trim()
-        ui.onRds(if (text.isEmpty()) name else "$name  $text")
+        ui.onRds(name, text)
         return
     }
 
@@ -179,7 +182,7 @@ private fun parseLine(line: String, ui: TunerUi) {
 private class TunerUi(
     val onFreq10: (Int) -> Unit,
     val onVol: (Int) -> Unit,
-    val onRds: (String) -> Unit,
+    val onRds: (String, String) -> Unit,        // имя станции и текст отдельно
     val onMode: (Int) -> Unit,
     val onListCount: (Int) -> Unit,
     val onScanCount: (Int) -> Unit,
@@ -215,6 +218,11 @@ fun TunerScreen() {
     val listStations = remember { mutableStateListOf<Int>() }
     val scanStations = remember { mutableStateListOf<Int>() }
 
+    // имена станций, выученные из RDS-пушей: ключ — частота в десятках кГц.
+    // Наполняется в процессе прослушивания; в списках показывается у тех
+    // станций, на которых приёмник уже принимал RDS.
+    val stationNames = remember { mutableStateMapOf<Int, String>() }
+
     // устройство и флаги для переподключения
     var device by remember { mutableStateOf<BluetoothDevice?>(null) }
     var wantConnected by remember { mutableStateOf(false) }
@@ -224,7 +232,13 @@ fun TunerScreen() {
         TunerUi(
             onFreq10 = { f -> fm = f / 100; fk = f % 100 },
             onVol = { vol = it },
-            onRds = { rds = it },
+            onRds = { name, text ->
+                // имя из пуша привязываем к текущей частоте — для списка станций
+                if (name.isNotBlank()) stationNames[fm * 100 + fk] = name
+                rds = if (text.isBlank()) name
+                else if (name.isBlank()) text
+                else "$name  $text"
+            },
             onMode = { mode = it },
             onListCount = { listCount = it },
             onScanCount = { scanCount = it },
@@ -273,6 +287,7 @@ fun TunerScreen() {
                     c.get(Calendar.HOUR_OF_DAY), c.get(Calendar.MINUTE), c.get(Calendar.SECOND)))
                 ble.send("GET")
                 ble.send("LISTS?")
+                ble.send("RDS?")          // подтянуть текущие RDS сразу после коннекта
             }
         }
         ble.onDeviceFound = { d ->
@@ -433,12 +448,15 @@ fun TunerScreen() {
             // Частота с автоподгоном размера под ширину экрана
             FreqDisplay(stringResource(R.string.freq_fmt, fm, fk))
 
-            // Управление частотой — крупные кнопки
+            // Управление частотой — крупные кнопки. После команды запрашиваем
+            // состояние: ответ OK на UP/DOWN в list/scanned не содержит частоты,
+            // GET вернёт "MODE=... FREQ=..." и подсветка списка догонит приёмник
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 Button(
                     onClick = {
                         haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                        if (link) ble.send("DOWN") else info = context.getString(R.string.err_mode)
+                        if (link) { ble.send("DOWN"); ble.send("GET") }
+                        else info = context.getString(R.string.err_mode)
                     },
                     modifier = Modifier
                         .weight(1f)
@@ -447,7 +465,8 @@ fun TunerScreen() {
                 Button(
                     onClick = {
                         haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                        if (link) ble.send("UP") else info = context.getString(R.string.err_mode)
+                        if (link) { ble.send("UP"); ble.send("GET") }
+                        else info = context.getString(R.string.err_mode)
                     },
                     modifier = Modifier
                         .weight(1f)
@@ -542,7 +561,8 @@ fun TunerScreen() {
                 color = Color(0xFF616161)
             )
 
-            // ---- Список станций: тап настраивает приёмник ----
+            // ---- Список станций: тап настраивает приёмник.
+            //      После частоты — имя станции из RDS, если оно известно ----
             if (mode == 1 || mode == 2) {
                 val stations = if (mode == 1) listStations else scanStations
                 if (stations.isEmpty()) {
@@ -568,7 +588,7 @@ fun TunerScreen() {
                                     .fillMaxWidth()
                                     .clickable { tapStation(f) }
                                     .padding(horizontal = 12.dp, vertical = 6.dp),
-                                horizontalArrangement = Arrangement.SpaceBetween,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
                                 Text(
@@ -581,6 +601,14 @@ fun TunerScreen() {
                                     fontSize = 20.sp,
                                     fontWeight = if (active) FontWeight.Bold else FontWeight.Normal,
                                     color = if (active) pink else Color(0xFF212121)
+                                )
+                                Text(
+                                    text = stationNames[f] ?: "",
+                                    fontSize = 14.sp,
+                                    color = gray,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f)
                                 )
                                 Text(
                                     text = if (active) "▶" else "",
