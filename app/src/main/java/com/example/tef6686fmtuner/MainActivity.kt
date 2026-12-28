@@ -3,6 +3,7 @@ package com.example.tef6686fmtuner
 import android.Manifest
 import android.annotation.SuppressLint
 import android.bluetooth.BluetoothDevice
+import android.content.Context
 import android.content.pm.PackageManager
 import android.os.Bundle
 import androidx.activity.ComponentActivity
@@ -62,6 +63,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
+import androidx.core.content.edit
 import androidx.core.view.WindowCompat
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
@@ -77,6 +79,25 @@ class MainActivity : ComponentActivity() {
         WindowCompat.getInsetsController(window, window.decorView).isAppearanceLightStatusBars = true
         setContent { TunerScreen() }
     }
+}
+
+// ------------------------------------------------------------------ Хранилище выученных названий
+
+private const val PREFS_NAME = "station_names"
+
+// окно тишины RDS, после которого имя считается устоявшимся
+// и фиксируется в списке выученных названий
+private val RDS_COLLECT_TIMEOUT = 10.seconds
+
+private fun stationPrefs(context: Context) =
+    context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+
+private fun loadStationNames(context: Context): Map<Int, String> {
+    val map = mutableMapOf<Int, String>()
+    stationPrefs(context).all.forEach { (k, v) ->
+        k.toIntOrNull()?.let { map[it] = v.toString() }
+    }
+    return map
 }
 
 // ------------------------------------------------------------------ Парсер ответов ESP32
@@ -235,25 +256,76 @@ fun TunerScreen() {
     val scanStations = remember { mutableStateListOf<Int>() }
 
     // имена станций, выученные из RDS-пушей: ключ — частота в десятках кГц.
-    // Наполняется в процессе прослушивания; в списках показывается у тех
-    // станций, на которых приёмник уже принимал RDS.
-    val stationNames = remember { mutableStateMapOf<Int, String>() }
+    // Наполняется в процессе прослушивания и восстанавливается из
+    // SharedPreferences при старте приложения; в списках показывается
+    // у тех станций, названия которых уже устоялись.
+    val stationNames = remember {
+        mutableStateMapOf<Int, String>().apply { putAll(loadStationNames(context)) }
+    }
+
+    // накопительный буфер RDS для выучивания: последние NAME/TEXT по текущей частоте
+    var rdsBufFreq by remember { mutableIntStateOf(0) }
+    var rdsBufName by remember { mutableStateOf("") }
+    var rdsBufText by remember { mutableStateOf("") }
+
+    // метка поступления RDS: каждое поступление перезапускает таймер стабилизации
+    var rdsCollectEpoch by remember { mutableIntStateOf(0) }
+
+    // последняя частота, о которой говорил приёмник — чтобы FREQ-пуш по той же
+    // частоте (троттлинг валкодера) не трогал строку RDS
+    var lastFreq10 by remember { mutableIntStateOf(fm * 100 + fk) }
 
     // устройство и флаги для переподключения
     var device by remember { mutableStateOf<BluetoothDevice?>(null) }
     var wantConnected by remember { mutableStateOf(false) }
     var userClosed by remember { mutableStateOf(false) }
 
+    // фиксация выученного имени: карта + SharedPreferences
+    fun saveLearnedName(freq: Int, name: String) {
+        if (freq <= 0 || name.isBlank()) return
+        stationNames[freq] = name
+        stationPrefs(context).edit { putString(freq.toString(), name) }
+    }
+
+    // сброс выученных названий: память, диск и накопительный буфер
+    fun clearStationNames() {
+        stationNames.clear()
+        stationPrefs(context).edit { clear() }
+        rdsBufFreq = 0
+        rdsBufName = ""
+        rdsBufText = ""
+    }
+
     val uiState = remember {
         TunerUi(
-            onFreq10 = { f -> fm = f / 100; fk = f % 100 },
+            onFreq10 = { f ->
+                fm = f / 100
+                fk = f % 100
+                // при реальной смене частоты строка RDS чистится сразу
+                if (f != lastFreq10) {
+                    lastFreq10 = f
+                    rds = ""
+                }
+            },
             onVol = { vol = it },
             onRds = { name, text ->
-                // имя из пуша привязываем к текущей частоте — для списка станций
-                if (name.isNotBlank()) stationNames[fm * 100 + fk] = name
+                val f = fm * 100 + fk
+                // строка RDS обновляется сразу по поступлении — как было до правок
                 rds = if (text.isBlank()) name
                 else if (name.isBlank()) text
                 else "$name  $text"
+                // выучивание: пуш копится в буфер, таймер стабилизации перезапускается
+                if (f != rdsBufFreq) {
+                    // сменилась частота — зафиксировать накопленное по прежней станции
+                    saveLearnedName(rdsBufFreq, rdsBufName)
+                    rdsBufFreq = f
+                    rdsBufName = name
+                    rdsBufText = text
+                } else {
+                    if (name.isNotBlank()) rdsBufName = name
+                    if (text.isNotBlank()) rdsBufText = text
+                }
+                rdsCollectEpoch++
             },
             onMode = { mode = it },
             onListCount = { listCount = it },
@@ -367,12 +439,21 @@ fun TunerScreen() {
         }
     }
 
+    // Фиксация выученного имени: 10 секунд тишины RDS — данные устоялись
+    LaunchedEffect(rdsCollectEpoch) {
+        if (rdsCollectEpoch > 0) {
+            delay(RDS_COLLECT_TIMEOUT)
+            saveLearnedName(rdsBufFreq, rdsBufName)
+        }
+    }
+
     fun tapStation(freq: Int) {
         haptic.performHapticFeedback(HapticFeedbackType.LongPress)
         if (!link) { info = context.getString(R.string.err_mode); return }
         ble.send("GOTO $freq")
         fm = freq / 100
         fk = freq % 100
+        rds = ""                          // смена станции — строка RDS чистится сразу
     }
 
     val pink = Color(0xFFE91E63)
@@ -409,6 +490,9 @@ fun TunerScreen() {
         3 -> R.string.btn_mode_vol
         else -> R.string.btn_mode_free
     }
+
+    // пять быстрых тапов по строке счётчика (окно 2,5 с) — сброс выученных названий
+    val tapTimes = remember { mutableStateListOf<Long>() }
 
     BoxWithConstraints(
         Modifier
@@ -586,10 +670,23 @@ fun TunerScreen() {
                 ) { Text(stringResource(R.string.btn_del)) }
             }
 
+            // Счётчик списка: обычный показ + пять быстрых тапов сбрасывают
+            // выученные названия, выучивание начинается заново
             Text(
                 text = stringResource(R.string.list_count, if (mode == 2) scanCount else listCount),
                 fontSize = 13.sp,
-                color = Color(0xFF616161)
+                color = Color(0xFF616161),
+                modifier = Modifier.clickable {
+                    val now = System.currentTimeMillis()
+                    tapTimes.add(now)
+                    while (tapTimes.size > 5) tapTimes.removeAt(0)
+                    if (tapTimes.size == 5 && now - tapTimes.first() <= 2500) {
+                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                        clearStationNames()
+                        info = "Названия станций сброшены — выучивание начнётся заново"
+                        tapTimes.clear()
+                    }
+                }
             )
 
             // ---- Список станций: тап настраивает приёмник.
