@@ -43,6 +43,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
@@ -280,9 +281,12 @@ fun TunerScreen() {
     var wantConnected by remember { mutableStateOf(false) }
     var userClosed by remember { mutableStateOf(false) }
 
-    // фиксация выученного имени: карта + SharedPreferences
+    // фиксация выученного имени: карта + SharedPreferences.
+    // Выученное непустое имя не перезаписывается — первый устоявшийся
+    // вариант закрепляется.
     fun saveLearnedName(freq: Int, name: String) {
         if (freq <= 0 || name.isBlank()) return
+        if (!stationNames[freq].isNullOrBlank()) return
         stationNames[freq] = name
         stationPrefs(context).edit { putString(freq.toString(), name) }
     }
@@ -401,6 +405,16 @@ fun TunerScreen() {
         onDispose { ble.disconnect() }
     }
 
+    // Повторный GET через 1 с после коннекта: первый ответ нередко теряется
+    // в момент установления связи, и режим приложения остаётся free,
+    // хотя приёмник уже в другом режиме
+    LaunchedEffect(link) {
+        if (link) {
+            delay(1.seconds)
+            if (link) ble.send("GET")
+        }
+    }
+
     // Автопереподключение через 3 секунды после разрыва (если не отключались вручную)
     LaunchedEffect(link, wantConnected, userClosed) {
         if (!link && wantConnected && !userClosed) {
@@ -447,9 +461,35 @@ fun TunerScreen() {
         }
     }
 
+    // двойной тап по строке списка (<= 400 мс) сбрасывает выученное имя станции
+    var lastTapFreq by remember { mutableIntStateOf(0) }
+    var lastTapTime by remember { mutableLongStateOf(0L) }
+
     fun tapStation(freq: Int) {
         haptic.performHapticFeedback(HapticFeedbackType.LongPress)
         if (!link) { info = context.getString(R.string.err_mode); return }
+
+        val now = System.currentTimeMillis()
+        if (freq == lastTapFreq && now - lastTapTime <= 400) {
+            // второй тап по той же строке: сброс выученного имени станции.
+            // Настраивать приёмник второй раз не нужно.
+            if (!stationNames[freq].isNullOrBlank()) {
+                stationNames.remove(freq)
+                stationPrefs(context).edit { remove(freq.toString()) }
+                if (rdsBufFreq == freq) {
+                    rdsBufName = ""
+                    rdsBufText = ""
+                    rdsCollectEpoch++      // таймер перезапустится и не вернёт имя
+                }
+                info = "Название сброшено — станция выучится заново"
+            }
+            lastTapFreq = 0
+            lastTapTime = 0
+            return
+        }
+        lastTapFreq = freq
+        lastTapTime = now
+
         ble.send("GOTO $freq")
         fm = freq / 100
         fk = freq % 100
@@ -553,11 +593,31 @@ fun TunerScreen() {
                 ) { AutoSizeText(stringResource(R.string.btn_scan), 14f) }
             }
 
+            // Строка RDS: показывает данные по мере поступления. Тап по строке
+            // заносит текущее имя станции в список выученных — не дожидаясь
+            // 10-секундной стабилизации. Ручное сохранение перекрывает защиту
+            // от перезаписи: пользователь сам решил, что сохранить.
             Text(
                 text = rds.ifBlank { stringResource(R.string.dash) },
                 fontSize = 14.sp,
                 color = Color(0xFF616161),
-                maxLines = 1
+                maxLines = 1,
+                modifier = Modifier.clickable {
+                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                    if (!link) {
+                        info = context.getString(R.string.err_mode)
+                    } else {
+                        val f = fm * 100 + fk
+                        val name = rdsBufName
+                        if (name.isBlank()) {
+                            info = "Имени пока нет — подождите RDS или качните частоту"
+                        } else {
+                            stationNames[f] = name
+                            stationPrefs(context).edit { putString(f.toString(), name) }
+                            info = "Имя $name занесено в список станций"
+                        }
+                    }
+                }
             )
 
             // Частота с автоподгоном размера под ширину экрана
