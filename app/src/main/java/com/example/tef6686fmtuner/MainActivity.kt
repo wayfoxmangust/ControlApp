@@ -2,7 +2,6 @@ package com.example.tef6686fmtuner
 
 import android.Manifest
 import android.annotation.SuppressLint
-import android.bluetooth.BluetoothDevice
 import android.content.pm.PackageManager
 import android.os.Bundle
 import androidx.activity.ComponentActivity
@@ -54,6 +53,7 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.res.colorResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -190,6 +190,10 @@ private class TunerUi(
     val onScanDone: () -> Unit          // пуш "SCAN DONE": скан на приёмнике завершён
 )
 
+// Состояние цикла подключения. Единственный источник истины для кнопки «Автомат»:
+// UI только отражает это состояние, не дублируя его отдельными флагами.
+private enum class ConnectionState { IDLE, SEARCHING, CONNECTED, NO_LINK }
+
 @SuppressLint("LocalContextGetResourceValueCall")
 @Composable
 fun TunerScreen() {
@@ -204,9 +208,10 @@ fun TunerScreen() {
     var mode by remember { mutableIntStateOf(0) }
     var listCount by remember { mutableIntStateOf(0) }
     var scanCount by remember { mutableIntStateOf(0) }
-    var link by remember { mutableStateOf(false) }
-    var scanning by remember { mutableStateOf(false) }
-    var info by remember { mutableStateOf(context.getString(R.string.scan_hint)) }
+    // Единственный источник истины о соединении — connState; link лишь производное
+    var connState by remember { mutableStateOf(ConnectionState.IDLE) }
+    val link = connState == ConnectionState.CONNECTED
+    var info by remember { mutableStateOf(context.getString(R.string.no_link)) }
 
     // пуш SCAN DONE получен: список SCAN на приёмнике финален
     var fwScanDone by remember { mutableStateOf(false) }
@@ -214,11 +219,6 @@ fun TunerScreen() {
     // содержимое списков, принятое с приёмника
     val listStations = remember { mutableStateListOf<Int>() }
     val scanStations = remember { mutableStateListOf<Int>() }
-
-    // устройство и флаги для переподключения
-    var device by remember { mutableStateOf<BluetoothDevice?>(null) }
-    var wantConnected by remember { mutableStateOf(false) }
-    var userClosed by remember { mutableStateOf(false) }
 
     val uiState = remember {
         TunerUi(
@@ -243,27 +243,38 @@ fun TunerScreen() {
         )
     }
 
+    val blePerms = listOf(Manifest.permission.BLUETOOTH_CONNECT, Manifest.permission.BLUETOOTH_SCAN)
+
     val permsLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
     ) { grants ->
         if (grants.values.all { it }) {
+            connState = ConnectionState.SEARCHING
             ble.startScan()
-            scanning = true
-        } else info = context.getString(R.string.perms_denied)
+        } else {
+            connState = ConnectionState.NO_LINK
+            info = context.getString(R.string.perms_denied)
+        }
     }
 
-    fun requirePermsOr(action: () -> Unit) {
-        val perms = listOf(Manifest.permission.BLUETOOTH_CONNECT, Manifest.permission.BLUETOOTH_SCAN)
-        if (perms.all { ContextCompat.checkSelfPermission(context, it) == PackageManager.PERMISSION_GRANTED })
-            action()
-        else permsLauncher.launch(perms.toTypedArray())
+    // Единственная точка входа в цикл подключения: и автозапуск, и тап по кнопке
+    fun beginAttempt() {
+        if (blePerms.all {
+                ContextCompat.checkSelfPermission(context, it) == PackageManager.PERMISSION_GRANTED
+            }
+        ) {
+            connState = ConnectionState.SEARCHING
+            ble.startScan()
+        } else {
+            permsLauncher.launch(blePerms.toTypedArray())
+        }
     }
 
     DisposableEffect(Unit) {
         ble.onLog = { info = it }
         ble.onMessage = { line -> parseLine(line, uiState) }
         ble.onConnected = { up ->
-            link = up
+            connState = if (up) ConnectionState.CONNECTED else ConnectionState.NO_LINK
             if (up) {
                 val c = Calendar.getInstance()
                 ble.send(String.format(
@@ -277,36 +288,29 @@ fun TunerScreen() {
         }
         ble.onDeviceFound = { d ->
             val name = try { d.name } catch (_: SecurityException) { null }
-            if (name != null && name.uppercase().contains("TEF")) {
+            if (name != null && name.uppercase().contains("TEF") &&
+                connState == ConnectionState.SEARCHING
+            ) {
                 ble.stopScan()
-                scanning = false
-                device = d
-                wantConnected = true
-                userClosed = false
                 ble.connect(d)
             }
         }
         onDispose { ble.disconnect() }
     }
 
-    // Автопереподключение через 3 секунды после разрыва (если не отключались вручную)
-    LaunchedEffect(link, wantConnected, userClosed) {
-        if (!link && wantConnected && !userClosed) {
-            info = context.getString(R.string.reconnecting)
-            delay(3.seconds)
-            if (!link && wantConnected && !userClosed) {
-                device?.let { ble.connect(it) }
-            }
-        }
-    }
+    // Автоподключение при запуске приложения — без тапов пользователя
+    LaunchedEffect(Unit) { beginAttempt() }
 
-    // Автоостанов сканирования через 10 секунд, если ничего не найдено
-    LaunchedEffect(scanning) {
-        if (scanning) {
-            delay(10.seconds)
+    // Окно попытки — 5 секунд на поиск и подключение. Если не успели, попытку
+    // прекращаем и не зацикливаемся: новое подключение только по тапу на кнопку.
+    LaunchedEffect(connState) {
+        if (connState != ConnectionState.SEARCHING) return@LaunchedEffect
+        delay(5.seconds)
+        if (connState == ConnectionState.SEARCHING) {
             ble.stopScan()
-            scanning = false
-            info = context.getString(R.string.scan_hint)
+            ble.disconnect()
+            connState = ConnectionState.NO_LINK
+            info = context.getString(R.string.no_link)
         }
     }
 
@@ -337,7 +341,6 @@ fun TunerScreen() {
     val pink = Color(0xFFE91E63)
     val green = Color(0xFF4CAF50)
     val gray = Color(0xFF9E9E9E)
-    val blue = Color(0xFF2196F3)
 
     val modeColorAnim by animateColorAsState(
         when {
@@ -347,18 +350,24 @@ fun TunerScreen() {
         },
         label = "modeColor"
     )
-    val connColorAnim by animateColorAsState(if (link) gray else blue, label = "connColor")
     val volAnim by animateFloatAsState(targetValue = vol / 100f, label = "volume")
 
-    // Пульсация кнопки «Сканировать» во время поиска
-    val scanTransition = rememberInfiniteTransition(label = "scan")
-    val scanPulse by scanTransition.animateFloat(
+    // Цвет кнопки «Автомат»: зелёный в подключённом состоянии, иначе нейтральный
+    val connColorAnim by animateColorAsState(
+        if (connState == ConnectionState.CONNECTED) colorResource(R.color.conn_connected)
+        else colorResource(R.color.conn_neutral),
+        label = "connColor"
+    )
+
+    // Мерцание кнопки, пока идёт поиск/подключение (пульсация альфы)
+    val connTransition = rememberInfiniteTransition(label = "conn")
+    val connPulse by connTransition.animateFloat(
         initialValue = 0.35f,
         targetValue = 1f,
         animationSpec = infiniteRepeatable(tween(700), RepeatMode.Reverse),
-        label = "pulse"
+        label = "connPulse"
     )
-    val scanAlpha = if (scanning) scanPulse else 1f
+    val connAlpha = if (connState == ConnectionState.SEARCHING) connPulse else 1f
 
     // Подпись кнопки режимов: листаем free / list / scanned, режим 3 (volume)
     // кнопкой не выбирается, но приёмник может в нём находиться — подпись честная
@@ -383,45 +392,31 @@ fun TunerScreen() {
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            // Связь и сканирование — наверху
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                Button(
-                    onClick = {
-                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                        if (link) {
-                            userClosed = true
-                            wantConnected = false
+            // Единая кнопка «Автомат»: сама ведёт весь цикл подключения.
+            // Тап по зелёной (подключено) — отключение, по нейтральной — новая попытка.
+            Button(
+                onClick = {
+                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                    when (connState) {
+                        ConnectionState.CONNECTED -> {
                             ble.disconnect()
-                        } else {
-                            val d = device
-                            if (d != null) {
-                                userClosed = false
-                                wantConnected = true
-                                ble.connect(d)
-                            } else requirePermsOr {
-                                ble.startScan()
-                                scanning = true
-                            }
+                            connState = ConnectionState.NO_LINK
                         }
-                    },
-                    colors = ButtonDefaults.buttonColors(containerColor = connColorAnim),
-                    modifier = Modifier.weight(1f)
-                ) {
-                    Text(stringResource(if (link) R.string.disconnect_btn else R.string.connect_btn))
-                }
-                Button(
-                    onClick = {
-                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                        requirePermsOr {
-                            ble.startScan()
-                            scanning = true
+                        ConnectionState.SEARCHING -> {
+                            // повторный тап во время поиска — отменить попытку
+                            ble.stopScan()
+                            connState = ConnectionState.NO_LINK
+                            info = context.getString(R.string.no_link)
                         }
-                    },
-                    modifier = Modifier
-                        .weight(1f)
-                        .alpha(scanAlpha)
-                ) { Text(stringResource(R.string.btn_scan)) }
-            }
+                        else -> beginAttempt()
+                    }
+                },
+                colors = ButtonDefaults.buttonColors(containerColor = connColorAnim),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .alpha(connAlpha),
+                shape = RoundedCornerShape(12.dp)
+            ) { Text(stringResource(R.string.btn_auto)) }
 
             Text(
                 text = rds.ifBlank { stringResource(R.string.dash) },
