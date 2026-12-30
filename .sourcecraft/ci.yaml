@@ -1,0 +1,31 @@
+on:
+  push:
+    - workflows: [build-apk]
+      filter:
+        branches: ["master"]
+
+workflows:
+  build-apk:
+    tasks:
+      - name: build-apk
+        cubes:
+          - name: assemble-debug-apk
+            image: eclipse-temurin:17-jdk
+            env:
+              ANDROID_HOME: /opt/android-sdk
+            script:
+              #Gradle сам скачает нужную версию — останется только Android SDK
+              - apt-get update && apt-get install -y wget unzip
+              - mkdir -p $ANDROID_HOME/cmdline-tools
+              - wget -q https://dl.google.com/android/repository/commandlinetools-linux-11076708_latest.zip -O /tmp/tools.zip
+              - unzip -q /tmp/tools.zip -d $ANDROID_HOME/cmdline-tools
+              - mv $ANDROID_HOME/cmdline-tools/cmdline-tools $ANDROID_HOME/cmdline-tools/latest
+              #Принимаем лицензии, чтобы AGP сам докачал platform/build-tools под compileSdk 37
+              - mkdir -p $ANDROID_HOME/licenses
+              - echo "24333f8a63b6825ea9c5514f83c2829b004d1fee" > $ANDROID_HOME/licenses/android-sdk-license
+              - echo "84831b9409646a918e30573bab4c9c91346d8abd" > $ANDROID_HOME/licenses/android-sdk-preview-license
+              - chmod +x ./gradlew
+              - ./gradlew assembleDebug --no-daemon
+            artifacts:
+              paths:
+                - app/build/outputs/apk/debug/app-debug.apk
