@@ -390,10 +390,22 @@ fun TunerScreen() {
         },
         label = "modeColor"
     )
-    val connColorAnim by animateColorAsState(if (link) gray else blue, label = "connColor")
+
+    // Сводное состояние главной кнопки:
+    //   link      — подключено (зелёная, статичная)
+    //   scanning  — идёт поиск устройства (мерцает)
+    //   connecting — устройство найдено, идёт подключение/переподключение (мерцает)
+    val connecting = device != null && !link
+    val busy = !link && (scanning || connecting)
+
+    val connColorAnim by animateColorAsState(
+        if (link) green else blue,
+        label = "connColor"
+    )
+
     val volAnim by animateFloatAsState(targetValue = vol / 100f, label = "volume")
 
-    // Пульсация кнопки «Сканировать» во время поиска
+    // Пульсация главной кнопки во время работы: скан или подключение
     val scanTransition = rememberInfiniteTransition(label = "scan")
     val scanPulse by scanTransition.animateFloat(
         initialValue = 0.35f,
@@ -401,7 +413,7 @@ fun TunerScreen() {
         animationSpec = infiniteRepeatable(tween(700), RepeatMode.Reverse),
         label = "pulse"
     )
-    val scanAlpha = if (scanning) scanPulse else 1f
+    val connAlpha = if (busy) scanPulse else 1f
 
     // Подпись кнопки режимов: листаем free / list / scanned, режим 3 (volume)
     // кнопкой не выбирается, но приёмник может в нём находиться — подпись честная
@@ -446,48 +458,54 @@ fun TunerScreen() {
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            // Связь и сканирование — наверху, видны всегда
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                Button(
-                    onClick = {
-                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                        if (link) {
+            // Единая кнопка связи: поиск -> подключение -> подключено
+            Button(
+                onClick = {
+                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                    when {
+                        // Подключено — отключаемся вручную, автопереподключение отменяем
+                        link -> {
                             userClosed = true
                             wantConnected = false
                             ble.disconnect()
-                        } else {
-                            val d = device
-                            if (d != null) {
-                                userClosed = false
-                                wantConnected = true
-                                ble.connect(d)
-                            } else requirePermsOr {
-                                ble.startScan()
-                                scanning = true
-                                showScanVideo = true
-                                scanGen++
-                            }
                         }
-                    },
-                    colors = ButtonDefaults.buttonColors(containerColor = connColorAnim),
-                    modifier = Modifier.weight(1f)
-                ) {
-                    Text(stringResource(if (link) R.string.disconnect_btn else R.string.connect_btn))
-                }
-                Button(
-                    onClick = {
-                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                        requirePermsOr {
+                        // Идёт скан — тап отменяет его
+                        scanning -> {
+                            ble.stopScan()
+                            scanning = false
+                            showScanVideo = false
+                            info = context.getString(R.string.scan_hint)
+                        }
+                        // Устройство уже найдено — переподключаемся к нему
+                        connecting -> {
+                            userClosed = false
+                            wantConnected = true
+                            device?.let { ble.connect(it) }
+                        }
+                        // Ничего не знаем — запускаем поиск (с запросом разрешений)
+                        else -> requirePermsOr {
                             ble.startScan()
                             scanning = true
                             showScanVideo = true
                             scanGen++
                         }
-                    },
-                    modifier = Modifier
-                        .weight(1f)
-                        .alpha(scanAlpha)
-                ) { Text(stringResource(R.string.btn_scan)) }
+                    }
+                },
+                colors = ButtonDefaults.buttonColors(containerColor = connColorAnim),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .alpha(connAlpha)
+            ) {
+                Text(
+                    stringResource(
+                        when {
+                            link       -> R.string.disconnect_btn
+                            scanning   -> R.string.btn_scanning
+                            connecting -> R.string.btn_connecting
+                            else       -> R.string.connect_btn
+                        }
+                    )
+                )
             }
 
             Text(
