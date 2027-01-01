@@ -2,13 +2,21 @@ package com.example.tef6686fmtuner
 
 import android.Manifest
 import android.annotation.SuppressLint
+import android.bluetooth.BluetoothDevice
 import android.content.pm.PackageManager
+import android.graphics.SurfaceTexture
+import android.media.AudioAttributes
+import android.media.MediaPlayer
 import android.os.Bundle
+import android.view.Surface
+import android.view.TextureView
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
@@ -16,6 +24,10 @@ import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -38,11 +50,13 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -52,20 +66,36 @@ import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
-import androidx.compose.ui.res.colorResource
+import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
+import androidx.core.net.toUri
 import androidx.core.view.WindowCompat
 import kotlinx.coroutines.delay
 import java.util.Calendar
 import java.util.Locale
 import kotlin.math.PI
 import kotlin.math.sin
+import kotlin.time.Duration
 import kotlin.time.Duration.Companion.seconds
+
+// ------------------------------------------------------------------ Видео: настройки
+
+// Время затухания последнего кадра скан-ролика
+private val SCAN_VIDEO_FADE = 5.seconds
+
+// Время затухания последнего кадра финального ролика
+private val CONNECT_VIDEO_FADE = 5.seconds
+
+// Прозрачность роликов: 1.0 — непрозрачно, 0.6 — фон просвечивает на 40%
+private const val SCAN_VIDEO_ALPHA = 0.6f
+private const val CONNECT_VIDEO_ALPHA = 0.6f
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -190,10 +220,6 @@ private class TunerUi(
     val onScanDone: () -> Unit          // пуш "SCAN DONE": скан на приёмнике завершён
 )
 
-// Состояние цикла подключения. Единственный источник истины для кнопки «Автомат»:
-// UI только отражает это состояние, не дублируя его отдельными флагами.
-private enum class ConnectionState { IDLE, SEARCHING, CONNECTED, NO_LINK }
-
 @SuppressLint("LocalContextGetResourceValueCall")
 @Composable
 fun TunerScreen() {
@@ -208,17 +234,26 @@ fun TunerScreen() {
     var mode by remember { mutableIntStateOf(0) }
     var listCount by remember { mutableIntStateOf(0) }
     var scanCount by remember { mutableIntStateOf(0) }
-    // Единственный источник истины о соединении — connState; link лишь производное
-    var connState by remember { mutableStateOf(ConnectionState.IDLE) }
-    val link = connState == ConnectionState.CONNECTED
-    var info by remember { mutableStateOf(context.getString(R.string.no_link)) }
+    var link by remember { mutableStateOf(false) }
+    var scanning by remember { mutableStateOf(false) }
+    var info by remember { mutableStateOf(context.getString(R.string.scan_hint)) }
 
     // пуш SCAN DONE получен: список SCAN на приёмнике финален
     var fwScanDone by remember { mutableStateOf(false) }
 
+    // Состояния видеомеханизма (как в AmpXY)
+    var showScanVideo by remember { mutableStateOf(true) }      // играет с запуска, пока нет связи
+    var showConnectVideo by remember { mutableStateOf(false) }
+    var scanGen by remember { mutableIntStateOf(0) }            // новое сканирование — перезапуск скан-ролика
+
     // содержимое списков, принятое с приёмника
     val listStations = remember { mutableStateListOf<Int>() }
     val scanStations = remember { mutableStateListOf<Int>() }
+
+    // устройство и флаги для переподключения
+    var device by remember { mutableStateOf<BluetoothDevice?>(null) }
+    var wantConnected by remember { mutableStateOf(false) }
+    var userClosed by remember { mutableStateOf(false) }
 
     val uiState = remember {
         TunerUi(
@@ -243,39 +278,33 @@ fun TunerScreen() {
         )
     }
 
-    val blePerms = listOf(Manifest.permission.BLUETOOTH_CONNECT, Manifest.permission.BLUETOOTH_SCAN)
-
     val permsLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
     ) { grants ->
         if (grants.values.all { it }) {
-            connState = ConnectionState.SEARCHING
             ble.startScan()
-        } else {
-            connState = ConnectionState.NO_LINK
-            info = context.getString(R.string.perms_denied)
-        }
+            scanning = true
+            showScanVideo = true
+            scanGen++
+        } else info = context.getString(R.string.perms_denied)
     }
 
-    // Единственная точка входа в цикл подключения: и автозапуск, и тап по кнопке
-    fun beginAttempt() {
-        if (blePerms.all {
-                ContextCompat.checkSelfPermission(context, it) == PackageManager.PERMISSION_GRANTED
-            }
-        ) {
-            connState = ConnectionState.SEARCHING
-            ble.startScan()
-        } else {
-            permsLauncher.launch(blePerms.toTypedArray())
-        }
+    fun requirePermsOr(action: () -> Unit) {
+        val perms = listOf(Manifest.permission.BLUETOOTH_CONNECT, Manifest.permission.BLUETOOTH_SCAN)
+        if (perms.all { ContextCompat.checkSelfPermission(context, it) == PackageManager.PERMISSION_GRANTED })
+            action()
+        else permsLauncher.launch(perms.toTypedArray())
     }
 
     DisposableEffect(Unit) {
         ble.onLog = { info = it }
         ble.onMessage = { line -> parseLine(line, uiState) }
         ble.onConnected = { up ->
-            connState = if (up) ConnectionState.CONNECTED else ConnectionState.NO_LINK
+            link = up
             if (up) {
+                // Подключение готово: скан-ролик больше не нужен, играем финальный
+                showScanVideo = false
+                showConnectVideo = true
                 val c = Calendar.getInstance()
                 ble.send(String.format(
                     Locale.US,
@@ -284,33 +313,43 @@ fun TunerScreen() {
                     c.get(Calendar.HOUR_OF_DAY), c.get(Calendar.MINUTE), c.get(Calendar.SECOND)))
                 ble.send("GET")
                 ble.send("LISTS?")
+            } else {
+                // При обрыве финальный ролик не нужен
+                showConnectVideo = false
             }
         }
         ble.onDeviceFound = { d ->
             val name = try { d.name } catch (_: SecurityException) { null }
-            if (name != null && name.uppercase().contains("TEF") &&
-                connState == ConnectionState.SEARCHING
-            ) {
+            if (name != null && name.uppercase().contains("TEF")) {
                 ble.stopScan()
+                scanning = false
+                device = d
+                wantConnected = true
+                userClosed = false
                 ble.connect(d)
             }
         }
         onDispose { ble.disconnect() }
     }
 
-    // Автоподключение при запуске приложения — без тапов пользователя
-    LaunchedEffect(Unit) { beginAttempt() }
+    // Автопереподключение через 3 секунды после разрыва (если не отключались вручную)
+    LaunchedEffect(link, wantConnected, userClosed) {
+        if (!link && wantConnected && !userClosed) {
+            info = context.getString(R.string.reconnecting)
+            delay(3.seconds)
+            if (!link && wantConnected && !userClosed) {
+                device?.let { ble.connect(it) }
+            }
+        }
+    }
 
-    // Окно попытки — 5 секунд на поиск и подключение. Если не успели, попытку
-    // прекращаем и не зацикливаемся: новое подключение только по тапу на кнопку.
-    LaunchedEffect(connState) {
-        if (connState != ConnectionState.SEARCHING) return@LaunchedEffect
-        delay(5.seconds)
-        if (connState == ConnectionState.SEARCHING) {
+    // Автоостанов сканирования через 10 секунд, если ничего не найдено
+    LaunchedEffect(scanning) {
+        if (scanning) {
+            delay(10.seconds)
             ble.stopScan()
-            ble.disconnect()
-            connState = ConnectionState.NO_LINK
-            info = context.getString(R.string.no_link)
+            scanning = false
+            info = context.getString(R.string.scan_hint)
         }
     }
 
@@ -341,6 +380,7 @@ fun TunerScreen() {
     val pink = Color(0xFFE91E63)
     val green = Color(0xFF4CAF50)
     val gray = Color(0xFF9E9E9E)
+    val blue = Color(0xFF2196F3)
 
     val modeColorAnim by animateColorAsState(
         when {
@@ -350,24 +390,18 @@ fun TunerScreen() {
         },
         label = "modeColor"
     )
+    val connColorAnim by animateColorAsState(if (link) gray else blue, label = "connColor")
     val volAnim by animateFloatAsState(targetValue = vol / 100f, label = "volume")
 
-    // Цвет кнопки «Автомат»: зелёный в подключённом состоянии, иначе нейтральный
-    val connColorAnim by animateColorAsState(
-        if (connState == ConnectionState.CONNECTED) colorResource(R.color.conn_connected)
-        else colorResource(R.color.conn_neutral),
-        label = "connColor"
-    )
-
-    // Мерцание кнопки, пока идёт поиск/подключение (пульсация альфы)
-    val connTransition = rememberInfiniteTransition(label = "conn")
-    val connPulse by connTransition.animateFloat(
+    // Пульсация кнопки «Сканировать» во время поиска
+    val scanTransition = rememberInfiniteTransition(label = "scan")
+    val scanPulse by scanTransition.animateFloat(
         initialValue = 0.35f,
         targetValue = 1f,
         animationSpec = infiniteRepeatable(tween(700), RepeatMode.Reverse),
-        label = "connPulse"
+        label = "pulse"
     )
-    val connAlpha = if (connState == ConnectionState.SEARCHING) connPulse else 1f
+    val scanAlpha = if (scanning) scanPulse else 1f
 
     // Подпись кнопки режимов: листаем free / list / scanned, режим 3 (volume)
     // кнопкой не выбирается, но приёмник может в нём находиться — подпись честная
@@ -385,6 +419,26 @@ fun TunerScreen() {
     ) {
         SinWavesBackground()
 
+        // Скан-ролик внизу: от запуска и до подключения; новое сканирование
+        // перезапускает его заново; после затухания последнего кадра поле уходит
+        if (!link && showScanVideo) {
+            key(scanGen) {
+                ScanVideoBottom(
+                    modifier = Modifier.align(Alignment.BottomCenter),
+                    onFinished = { showScanVideo = false }
+                )
+            }
+        }
+
+        // Финальный ролик: по подключению; последний кадр тает 5 секунд,
+        // затем поле гаснет. При обрыве связи убирается сразу
+        if (showConnectVideo) {
+            ConnectVideoBottom(
+                modifier = Modifier.align(Alignment.BottomCenter),
+                onFinished = { showConnectVideo = false }
+            )
+        }
+
         Column(
             Modifier
                 .fillMaxSize()
@@ -392,31 +446,49 @@ fun TunerScreen() {
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            // Единая кнопка «Автомат»: сама ведёт весь цикл подключения.
-            // Тап по зелёной (подключено) — отключение, по нейтральной — новая попытка.
-            Button(
-                onClick = {
-                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                    when (connState) {
-                        ConnectionState.CONNECTED -> {
+            // Связь и сканирование — наверху, видны всегда
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Button(
+                    onClick = {
+                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                        if (link) {
+                            userClosed = true
+                            wantConnected = false
                             ble.disconnect()
-                            connState = ConnectionState.NO_LINK
+                        } else {
+                            val d = device
+                            if (d != null) {
+                                userClosed = false
+                                wantConnected = true
+                                ble.connect(d)
+                            } else requirePermsOr {
+                                ble.startScan()
+                                scanning = true
+                                showScanVideo = true
+                                scanGen++
+                            }
                         }
-                        ConnectionState.SEARCHING -> {
-                            // повторный тап во время поиска — отменить попытку
-                            ble.stopScan()
-                            connState = ConnectionState.NO_LINK
-                            info = context.getString(R.string.no_link)
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = connColorAnim),
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Text(stringResource(if (link) R.string.disconnect_btn else R.string.connect_btn))
+                }
+                Button(
+                    onClick = {
+                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                        requirePermsOr {
+                            ble.startScan()
+                            scanning = true
+                            showScanVideo = true
+                            scanGen++
                         }
-                        else -> beginAttempt()
-                    }
-                },
-                colors = ButtonDefaults.buttonColors(containerColor = connColorAnim),
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .alpha(connAlpha),
-                shape = RoundedCornerShape(12.dp)
-            ) { Text(stringResource(R.string.btn_auto)) }
+                    },
+                    modifier = Modifier
+                        .weight(1f)
+                        .alpha(scanAlpha)
+                ) { Text(stringResource(R.string.btn_scan)) }
+            }
 
             Text(
                 text = rds.ifBlank { stringResource(R.string.dash) },
@@ -428,166 +500,181 @@ fun TunerScreen() {
             // Частота с автоподгоном размера под ширину экрана
             FreqDisplay(stringResource(R.string.freq_fmt, fm, fk))
 
-            // Управление частотой — крупные кнопки
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                Button(
-                    onClick = {
-                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                        if (link) ble.send("DOWN") else info = context.getString(R.string.err_mode)
-                    },
-                    modifier = Modifier
-                        .weight(1f)
-                        .height(96.dp)
-                ) { Text(stringResource(R.string.btn_down)) }
-                Button(
-                    onClick = {
-                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                        if (link) ble.send("UP") else info = context.getString(R.string.err_mode)
-                    },
-                    modifier = Modifier
-                        .weight(1f)
-                        .height(96.dp)
-                ) { Text(stringResource(R.string.btn_up)) }
-            }
-
-            // Громкость: команда с относительным шагом ±20 (2 дБ), как у валкодера.
-            // Прошивка трактует аргумент с "+"/"-" как относительный — так и шлём.
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                Button(
-                    onClick = {
-                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                        if (!link) info = context.getString(R.string.err_mode)
-                        else {
-                            ble.send("VOL -20")
-                            vol = volFwToApp((volAppToFw(vol) - 20).coerceIn(FW_VOL_MIN, FW_VOL_MAX))
-                        }
-                    },
-                    modifier = Modifier
-                        .weight(1f)
-                        .height(96.dp)
-                ) { Text(stringResource(R.string.btn_vol_dn)) }
-                Button(
-                    onClick = {
-                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                        if (!link) info = context.getString(R.string.err_mode)
-                        else {
-                            ble.send("VOL +20")
-                            vol = volFwToApp((volAppToFw(vol) + 20).coerceIn(FW_VOL_MIN, FW_VOL_MAX))
-                        }
-                    },
-                    modifier = Modifier
-                        .weight(1f)
-                        .height(96.dp)
-                ) { Text(stringResource(R.string.btn_vol_up)) }
-            }
-
-            LinearProgressIndicator(
-                progress = { volAnim },
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(8.dp)
-            )
-
-            // Листание режимов: free -> list -> scanned -> free, режим volume (3)
-            // не выбирается кнопкой — им управляет валкодер на приёмнике
-            Button(
-                onClick = {
-                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                    if (!link) info = context.getString(R.string.err_mode)
-                    else {
-                        var next = (mode + 1) % 4
-                        if (next == 3) next = 0
-                        mode = next
-                        ble.send("MODE $next")
+            // ---- Всё ниже частоты скрыто до подключения ----
+            AnimatedVisibility(
+                visible = link,
+                enter = fadeIn(tween(400)) + expandVertically(tween(400)),
+                exit = fadeOut(tween(400)) + shrinkVertically(tween(400))
+            ) {
+                Column(
+                    Modifier.fillMaxWidth(),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    // Управление частотой — крупные кнопки
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Button(
+                            onClick = {
+                                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                if (link) ble.send("DOWN") else info = context.getString(R.string.err_mode)
+                            },
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(96.dp)
+                        ) { Text(stringResource(R.string.btn_down)) }
+                        Button(
+                            onClick = {
+                                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                if (link) ble.send("UP") else info = context.getString(R.string.err_mode)
+                            },
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(96.dp)
+                        ) { Text(stringResource(R.string.btn_up)) }
                     }
-                },
-                colors = ButtonDefaults.buttonColors(containerColor = modeColorAnim),
-                modifier = Modifier.fillMaxWidth(),
-                shape = RoundedCornerShape(12.dp)
-            ) { Text(stringResource(modeLabel)) }
 
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                // SAVE работает из любого режима — прошивка v1.3 это умеет
-                Button(
-                    onClick = {
-                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                        if (!link || mode == 3) info = context.getString(R.string.err_mode)
-                        else { ble.send("SAVE"); ble.send("LIST?") }
-                    },
-                    modifier = Modifier.weight(1f)
-                ) { Text(stringResource(R.string.btn_add)) }
-                Button(
-                    onClick = {
-                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                        if (!link || mode == 0 || mode == 3) info = context.getString(R.string.err_mode)
-                        else if ((if (mode == 2) scanCount else listCount) <= 0)
-                            info = context.getString(R.string.list_empty)
-                        else {
-                            ble.send("DEL")
-                            ble.send(if (mode == 2) "SCAN?" else "LIST?")
-                        }
-                    },
-                    modifier = Modifier.weight(1f)
-                ) { Text(stringResource(R.string.btn_del)) }
-            }
+                    // Громкость: команда с относительным шагом ±20 (2 дБ), как у валкодера.
+                    // Прошивка трактует аргумент с "+"/"-" как относительный — так и шлём.
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Button(
+                            onClick = {
+                                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                if (!link) info = context.getString(R.string.err_mode)
+                                else {
+                                    ble.send("VOL -20")
+                                    vol = volFwToApp((volAppToFw(vol) - 20).coerceIn(FW_VOL_MIN, FW_VOL_MAX))
+                                }
+                            },
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(96.dp)
+                        ) { Text(stringResource(R.string.btn_vol_dn)) }
+                        Button(
+                            onClick = {
+                                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                if (!link) info = context.getString(R.string.err_mode)
+                                else {
+                                    ble.send("VOL +20")
+                                    vol = volFwToApp((volAppToFw(vol) + 20).coerceIn(FW_VOL_MIN, FW_VOL_MAX))
+                                }
+                            },
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(96.dp)
+                        ) { Text(stringResource(R.string.btn_vol_up)) }
+                    }
 
-            Text(
-                text = stringResource(R.string.list_count, if (mode == 2) scanCount else listCount),
-                fontSize = 13.sp,
-                color = Color(0xFF616161)
-            )
-
-            // ---- Список станций: тап настраивает приёмник ----
-            if (mode == 1 || mode == 2) {
-                val stations = if (mode == 1) listStations else scanStations
-                if (stations.isEmpty()) {
-                    Text(
-                        text = when {
-                            mode == 2 && fwScanDone -> "Скан завершён: станций не найдено"
-                            mode == 2               -> "Сканирование... список появится по завершении"
-                            else                    -> "Список пуст"
-                        },
-                        fontSize = 13.sp,
-                        color = Color(0xFF9E9E9E)
-                    )
-                } else {
-                    LazyColumn(
-                        Modifier
+                    LinearProgressIndicator(
+                        progress = { volAnim },
+                        modifier = Modifier
                             .fillMaxWidth()
-                            .weight(1f, fill = false)
-                    ) {
-                        itemsIndexed(stations) { i, f ->
-                            val active = f == fm * 100 + fk
-                            Row(
+                            .height(8.dp)
+                    )
+
+                    // Листание режимов: free -> list -> scanned -> free, режим volume (3)
+                    // не выбирается кнопкой — им управляет валкодер на приёмнике
+                    Button(
+                        onClick = {
+                            haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                            if (!link) info = context.getString(R.string.err_mode)
+                            else {
+                                var next = (mode + 1) % 4
+                                if (next == 3) next = 0
+                                mode = next
+                                ble.send("MODE $next")
+                            }
+                        },
+                        colors = ButtonDefaults.buttonColors(containerColor = modeColorAnim),
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(12.dp)
+                    ) { Text(stringResource(modeLabel)) }
+
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        // SAVE работает из любого режима — прошивка v1.3 это умеет
+                        Button(
+                            onClick = {
+                                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                if (!link || mode == 3) info = context.getString(R.string.err_mode)
+                                else { ble.send("SAVE"); ble.send("LIST?") }
+                            },
+                            modifier = Modifier.weight(1f)
+                        ) { Text(stringResource(R.string.btn_add)) }
+                        Button(
+                            onClick = {
+                                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                if (!link || mode == 0 || mode == 3) info = context.getString(R.string.err_mode)
+                                else if ((if (mode == 2) scanCount else listCount) <= 0)
+                                    info = context.getString(R.string.list_empty)
+                                else {
+                                    ble.send("DEL")
+                                    ble.send(if (mode == 2) "SCAN?" else "LIST?")
+                                }
+                            },
+                            modifier = Modifier.weight(1f)
+                        ) { Text(stringResource(R.string.btn_del)) }
+                    }
+
+                    Text(
+                        text = stringResource(R.string.list_count, if (mode == 2) scanCount else listCount),
+                        fontSize = 13.sp,
+                        color = Color(0xFF616161)
+                    )
+
+                    // ---- Список станций: тап настраивает приёмник ----
+                    if (mode == 1 || mode == 2) {
+                        val stations = if (mode == 1) listStations else scanStations
+                        if (stations.isEmpty()) {
+                            Text(
+                                text = when {
+                                    mode == 2 && fwScanDone -> "Скан завершён: станций не найдено"
+                                    mode == 2               -> "Сканирование... список появится по завершении"
+                                    else                    -> "Список пуст"
+                                },
+                                fontSize = 13.sp,
+                                color = Color(0xFF9E9E9E)
+                            )
+                        } else {
+                            LazyColumn(
                                 Modifier
                                     .fillMaxWidth()
-                                    .clickable { tapStation(f) }
-                                    .padding(horizontal = 12.dp, vertical = 6.dp),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically
+                                    .weight(1f, fill = false)
                             ) {
-                                Text(
-                                    text = "${i + 1}",
-                                    fontSize = 14.sp,
-                                    color = gray
-                                )
-                                Text(
-                                    text = String.format(Locale.US, "%.2f МГц", f / 100.0),
-                                    fontSize = 20.sp,
-                                    fontWeight = if (active) FontWeight.Bold else FontWeight.Normal,
-                                    color = if (active) pink else Color(0xFF212121)
-                                )
-                                Text(
-                                    text = if (active) "▶" else "",
-                                    fontSize = 16.sp,
-                                    color = pink
-                                )
+                                itemsIndexed(stations) { i, f ->
+                                    val active = f == fm * 100 + fk
+                                    Row(
+                                        Modifier
+                                            .fillMaxWidth()
+                                            .clickable { tapStation(f) }
+                                            .padding(horizontal = 12.dp, vertical = 6.dp),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Text(
+                                            text = "${i + 1}",
+                                            fontSize = 14.sp,
+                                            color = gray
+                                        )
+                                        Text(
+                                            text = String.format(Locale.US, "%.2f МГц", f / 100.0),
+                                            fontSize = 20.sp,
+                                            fontWeight = if (active) FontWeight.Bold else FontWeight.Normal,
+                                            color = if (active) pink else Color(0xFF212121)
+                                        )
+                                        Text(
+                                            text = if (active) "▶" else "",
+                                            fontSize = 16.sp,
+                                            color = pink
+                                        )
+                                    }
+                                }
                             }
                         }
                     }
                 }
             }
 
+            // Инфо-строка остаётся видимой и до подключения: она же показывает
+            // «Нет разрешений», «Переподключение» и подсказку скана
             Text(
                 text = info,
                 fontSize = 12.sp,
@@ -596,6 +683,168 @@ fun TunerScreen() {
             )
         }
     }
+}
+
+// ------------------------------------------------------------------ Видео: общая база
+
+// Ролик внизу экрана с сохранением пропорций.
+// Плеер — MediaPlayer поверх TextureView: альфа и затухание
+// применяются гарантированно, в отличие от VideoView/SurfaceView.
+// Высота полосы считается из реального соотношения сторон кадра.
+@Composable
+private fun BottomVideo(
+    resourceId: Int,
+    modifier: Modifier,
+    holdOnLastFrame: Duration,
+    fadeOut: Duration,
+    onLoopEnd: () -> Unit,
+    restartAfterPause: Boolean,
+    videoAlpha: Float = 1f
+) {
+    val context = LocalContext.current
+    val windowInfo = LocalWindowInfo.current
+    val density = LocalDensity.current
+    // Пока метаданные не загружены — считаем ролик 16:9,
+    // после onPrepared подставляем реальное соотношение сторон
+    var aspect by remember { mutableFloatStateOf(16f / 9f) }
+    val widthDp = with(density) { windowInfo.containerSize.width.toDp() }
+    val videoHeight = widthDp / aspect
+
+    // Свежая ссылка на колбэк, чтобы завершение не поймало устаревшую лямбду
+    val onLoopEndCurrent by rememberUpdatedState(onLoopEnd)
+
+    // Ролик доиграл: дальше фазой управляет LaunchedEffect
+    var ended by remember { mutableStateOf(false) }
+
+    // Первый кадр реально отрисован: до этого поле прозрачно,
+    // чтобы не было видно чёрную полосу недекодированного буфера
+    var frameReady by remember { mutableStateOf(false) }
+
+    // Затухание: 1 — полноцветно, 0 — полностью прозрачно
+    val fade = remember { Animatable(1f) }
+
+    // Плеер живёт в состоянии, доступен и колбэкам, и LaunchedEffect
+    val player = remember { MediaPlayer() }
+
+    DisposableEffect(Unit) {
+        onDispose {
+            player.setSurface(null)
+            player.release()
+        }
+    }
+
+    // Финализация после конца ролика — управляется состоянием, а не потоком плеера
+    LaunchedEffect(ended) {
+        if (!ended) return@LaunchedEffect
+        if (restartAfterPause) {
+            // Скан-ролик: пауза на последнем кадре, потом рестарт с начала
+            delay(holdOnLastFrame)
+            player.seekTo(0)
+            player.start()
+            ended = false
+        } else if (fadeOut > Duration.ZERO) {
+            // Ролик: последний кадр тает fadeOut,
+            // затем поле плеера уходит с экрана
+            fade.animateTo(0f, tween(fadeOut.inWholeMilliseconds.toInt()))
+            onLoopEndCurrent()
+        } else {
+            delay(holdOnLastFrame)
+            onLoopEndCurrent()
+        }
+    }
+
+    AndroidView(
+        factory = { ctx ->
+            TextureView(ctx).apply {
+                surfaceTextureListener = object : TextureView.SurfaceTextureListener {
+                    override fun onSurfaceTextureAvailable(
+                        st: SurfaceTexture, width: Int, height: Int
+                    ) {
+                        try {
+                            player.setSurface(Surface(st))
+                            // Современная замена устаревшему setAudioStreamType
+                            player.setAudioAttributes(
+                                AudioAttributes.Builder()
+                                    .setUsage(AudioAttributes.USAGE_MEDIA)
+                                    .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+                                    .build()
+                            )
+                            player.setDataSource(
+                                context,
+                                "android.resource://${context.packageName}/$resourceId".toUri()
+                            )
+                            player.isLooping = false
+                            player.setVolume(0f, 0f)   // без звука; убери, если нужен звук
+                            player.setOnPreparedListener { mp ->
+                                // Буфер поверхности — точно под размер кадра:
+                                // без этого первые кадры рисуются с неверной геометрией
+                                if (mp.videoWidth > 0 && mp.videoHeight > 0) {
+                                    st.setDefaultBufferSize(mp.videoWidth, mp.videoHeight)
+                                    aspect = mp.videoWidth.toFloat() / mp.videoHeight
+                                }
+                                mp.start()
+                            }
+                            player.setOnCompletionListener { ended = true }
+                            player.prepareAsync()
+                        } catch (_: Exception) {
+                            // Источник недоступен — молча ничего не играем
+                        }
+                    }
+
+                    override fun onSurfaceTextureSizeChanged(
+                        st: SurfaceTexture, width: Int, height: Int
+                    ) {}
+
+                    override fun onSurfaceTextureDestroyed(st: SurfaceTexture): Boolean {
+                        // pause, а не stop: после stop() плеер нельзя
+                        // перезапустить без prepareAsync()
+                        player.pause()
+                        return true
+                    }
+
+                    override fun onSurfaceTextureUpdated(st: SurfaceTexture) {
+                        // Первый настоящий кадр пришёл — можно показывать поле
+                        if (!frameReady) frameReady = true
+                    }
+                }
+            }
+        },
+        modifier = modifier
+            .fillMaxWidth()
+            .height(videoHeight)
+            .alpha(if (frameReady) videoAlpha * fade.value else 0f)
+    )
+}
+
+// Скан-ролик t3.mp4: играет один раз без звука, после конца
+// последний кадр плавно тает 5 секунд, затем onFinished гасит поле.
+@Composable
+fun ScanVideoBottom(modifier: Modifier, onFinished: () -> Unit) {
+    BottomVideo(
+        resourceId = R.raw.t3,
+        modifier = modifier,
+        holdOnLastFrame = Duration.ZERO,
+        fadeOut = SCAN_VIDEO_FADE,
+        onLoopEnd = onFinished,
+        restartAfterPause = false,
+        videoAlpha = SCAN_VIDEO_ALPHA
+    )
+}
+
+// Финальный ролик tf.mp4: играет один раз, последний кадр плавно тает
+// за 5 секунд, затем вызывается onFinished — поле плеера уходит с экрана.
+// Запускается по подключению.
+@Composable
+fun ConnectVideoBottom(modifier: Modifier, onFinished: () -> Unit) {
+    BottomVideo(
+        resourceId = R.raw.tf,
+        modifier = modifier,
+        holdOnLastFrame = Duration.ZERO,
+        fadeOut = CONNECT_VIDEO_FADE,
+        onLoopEnd = onFinished,
+        restartAfterPause = false,
+        videoAlpha = CONNECT_VIDEO_ALPHA
+    )
 }
 
 // ------------------------------------------------------------------ Частота с автоподгоном
